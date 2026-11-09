@@ -1,0 +1,19 @@
+[package]
+name = "session"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Start and save coding-agent sessions from git-tracked notes, in one call each."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "session"
+path = "src/lib.rs"
+
+[[bin]]
+name = "session-start"
+path = "src/bin/session-start.rs"
+
+[[bin]]
+name = "session-save"
+path = "src/bin/session-save.rs"
