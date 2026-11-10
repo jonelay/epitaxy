@@ -2,6 +2,7 @@
 //! Meant for Claude Code's `!session-start`: output lands in the conversation with no agent turn.
 
 use session::start::{Opts, run};
+use session::{Fail, Repo};
 
 fn main() {
     let mut o = Opts::default();
@@ -16,7 +17,10 @@ fn main() {
             _ => return usage(),
         }
     }
-    match run(&o) {
+    let r = Repo::discover()
+        .map_err(Fail::Failed)
+        .and_then(|repo| run(&repo, &o));
+    match r {
         Ok(s) => print!("{s}"),
         Err(e) => {
             eprintln!("session-start: {e}");

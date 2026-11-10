@@ -1,7 +1,8 @@
-//! `finish` against a scratch repository. One test: the working directory is process-wide.
+//! `finish` against a scratch repository.
 
 mod common;
 use common::{init_repo, isolate_git, sh};
+use session::Repo;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -22,24 +23,24 @@ fn finish_updates_log_and_commits() {
     sh(&d, &["add", "-A"]);
     sh(&d, &["commit", "-q", "-m", "init"]);
 
-    std::env::set_current_dir(&d).unwrap();
-    assert_eq!(session::number(), Ok(4));
+    let repo = Repo::at(&d);
+    assert_eq!(session::number(&repo), Ok(4));
     std::fs::write(s.join("NEXT-SESSION.md"), handoff(4)).unwrap();
-    let missing = session::save::finish(4, "t", Some("2026-11-09")).unwrap_err();
+    let missing = session::save::finish(&repo, 4, "t", Some("2026-11-09")).unwrap_err();
     assert_eq!(missing.code(), 1, "{missing:?}");
     assert!(
         missing.to_string().contains("session-04-t-2026-11-09.md"),
         "names the missing file: {missing:?}"
     );
     std::fs::write(s.join("session-04-t-2026-11-09.md"), "# S4\n").unwrap();
-    let r = session::save::finish(4, "t", Some("2026-11-09")).unwrap();
+    let r = session::save::finish(&repo, 4, "t", Some("2026-11-09")).unwrap();
     assert!(r.contains("session 4: t"), "{r}");
     let log = std::fs::read_to_string(s.join("session-log.md")).unwrap();
     assert!(
         log.contains("Session 4 — 2026-11-09") && log.contains("| 4 | t |"),
         "{log}"
     );
-    let again = session::save::finish(4, "t", Some("2026-11-09")).unwrap_err();
+    let again = session::save::finish(&repo, 4, "t", Some("2026-11-09")).unwrap_err();
     assert_eq!(
         again.code(),
         1,
@@ -54,7 +55,7 @@ fn finish_updates_log_and_commits() {
     std::fs::write(&hook, "#!/bin/sh\necho HOOKMSG-nope >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let before = std::fs::read_to_string(s.join("session-log.md")).unwrap();
-    let e = session::save::finish(5, "u", Some("2026-11-10")).unwrap_err();
+    let e = session::save::finish(&repo, 5, "u", Some("2026-11-10")).unwrap_err();
     assert_eq!(e.code(), 2, "{e:?}");
     assert!(e.to_string().contains("HOOKMSG-nope"), "{e:?}");
     assert_eq!(
@@ -73,10 +74,10 @@ fn finish_updates_log_and_commits() {
     std::fs::remove_file(&hook).unwrap();
     std::fs::write(d.join("other.txt"), "x").unwrap();
     sh(&d, &["add", "other.txt"]);
-    let e = session::save::finish(5, "u", Some("2026-11-10")).unwrap_err();
+    let e = session::save::finish(&repo, 5, "u", Some("2026-11-10")).unwrap_err();
     assert_eq!(e.code(), 1, "{e:?}");
     assert!(e.to_string().contains("other.txt"), "{e:?}");
     sh(&d, &["reset", "-q", "other.txt"]);
-    let r = session::save::finish(5, "u", Some("2026-11-10")).unwrap();
+    let r = session::save::finish(&repo, 5, "u", Some("2026-11-10")).unwrap();
     assert!(r.contains("session 5: u"), "{r}");
 }

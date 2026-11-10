@@ -71,6 +71,58 @@ fn start_number_counts_other_session_branch() {
     assert!(r.out.starts_with("This is Session 10."), "{}", r.out);
 }
 
+/// A scratch session repo whose `origin` is a bare repo, with `main` pushed and tracking.
+fn repo_with_origin() -> (tempfile::TempDir, tempfile::TempDir) {
+    let t = scratch_session_repo();
+    let o = tempfile::tempdir().unwrap();
+    sh(o.path(), &["init", "-q", "--bare", "-b", "main"]);
+    let url = o.path().to_str().unwrap().to_string();
+    sh(t.path(), &["remote", "add", "origin", &url]);
+    sh(t.path(), &["push", "-q", "-u", "origin", "main"]);
+    (t, o)
+}
+
+#[test]
+fn start_fetches_before_numbering() {
+    let (t, o) = repo_with_origin();
+    // A second clone publishes session-9-x; `t` has not fetched it yet.
+    let other = tempfile::tempdir().unwrap();
+    let url = o.path().to_str().unwrap();
+    sh(other.path(), &["clone", "-q", url, "."]);
+    sh(
+        other.path(),
+        &["push", "-q", "origin", "HEAD:refs/heads/session-9-x"],
+    );
+    let r = run(SESSION_START, t.path(), &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.starts_with("This is Session 10."), "{}", r.out);
+}
+
+#[test]
+fn start_reports_workspace_fetch_failure_in_input_order() {
+    let t = scratch_session_repo();
+    let good = plain_repo();
+    let bad = plain_repo();
+    sh(
+        bad.path(),
+        &["remote", "add", "origin", "/nonexistent/remote.git"],
+    );
+    let repos = format!("{}:{}", bad.path().display(), good.path().display());
+    let r = cmd(SESSION_START, t.path(), &[])
+        .env("SESSION_SYNC_REPOS", repos)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&r.stdout);
+    assert_eq!(r.status.code(), Some(0));
+    let ws = out.split("## WORKSPACE\n").nth(1).unwrap();
+    let name = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let (bn, gn) = (name(bad.path()), name(good.path()));
+    let failed = format!("fetch failed: {bn}");
+    let (fi, gi) = (ws.find(&failed), ws.find(&format!("{gn:<8}")));
+    assert!(fi.is_some() && gi.is_some() && fi < gi, "{ws}");
+    assert_eq!(ws.matches("fetch failed").count(), 1, "{ws}");
+}
+
 #[test]
 fn start_rejects_bad_flags() {
     let t = scratch_session_repo();
@@ -152,16 +204,28 @@ fn gather_unknown_subcommand_is_usage_exit_2() {
 }
 
 #[test]
-fn gather_fetches_unconditionally() {
-    // No remote at all: `git fetch -q` succeeds, so nothing is reported.
+fn gather_fetches_only_with_an_upstream() {
+    // No remote at all: nothing to fetch, nothing reported.
     let t = scratch_session_repo();
     let r = run(SESSION_SAVE, t.path(), &[]);
     assert!(!r.out.contains("fetch failed"), "{}", r.out);
-    // BUG: a remote without an upstream still gets fetched (start guards on upstream);
-    // an unreachable one reports "fetch failed". `gather` should guard like start does.
+    // A remote without an upstream is not fetched either (as in start).
     sh(
         t.path(),
         &["remote", "add", "origin", "/nonexistent/remote.git"],
+    );
+    let r = run(SESSION_SAVE, t.path(), &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("fetch failed"), "{}", r.out);
+    // With an upstream, an unreachable remote is reported.
+    sh(t.path(), &["config", "branch.main.remote", "origin"]);
+    sh(
+        t.path(),
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    sh(
+        t.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
     );
     let r = run(SESSION_SAVE, t.path(), &[]);
     assert_eq!(r.code, 0, "{}", r.err);
@@ -171,11 +235,7 @@ fn gather_fetches_unconditionally() {
         r.out
     );
     let s = run(SESSION_START, t.path(), &[]);
-    assert!(
-        s.out.contains("(no upstream)") && !s.out.contains("fetch failed"),
-        "{}",
-        s.out
-    );
+    assert!(s.out.contains("fetch failed"), "{}", s.out);
 }
 
 #[test]

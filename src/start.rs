@@ -1,9 +1,6 @@
 //! `session-start`: one report that replaces the startup skill's reads.
 
-use crate::{
-    Fail, NEXT, SD, decisions_section, enter_root, git, git_in, git_or_marker, git_res, latest_log,
-    number,
-};
+use crate::{Fail, NEXT, Repo, SD, decisions_section, number_on};
 use std::fmt::Write;
 
 /// Options for [`run`].
@@ -73,6 +70,24 @@ pub fn remote_script(repos: &[String], home: &str) -> String {
         .collect()
 }
 
+/// Run `script` on `host` over ssh: no password prompt, 6 s to connect, 20 s in all.
+fn ssh_check(host: &str, script: &str) -> Option<String> {
+    crate::run(
+        "timeout",
+        &[
+            "20",
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=6",
+            "--",
+            host,
+            script,
+        ],
+    )
+}
+
 /// Split a default ref such as `origin/main` into remote and branch.
 fn split_default(def: &str) -> (&str, &str) {
     def.split_once('/').unwrap_or(("origin", def))
@@ -127,15 +142,17 @@ pub fn default_branch_handoff(
 }
 
 /// Gather the worktree rows with a handful of git calls and render the section.
-fn worktrees_section(def: &str) -> Option<String> {
+fn worktrees_section(repo: &Repo, def: &str) -> Option<String> {
     use crate::worktrees::{Agents, Row, is_agent, parse, section};
+    let root = repo.root.to_string_lossy();
+    let git = |a: &[&str]| repo.git(a);
+    let git_in = |d: &str, a: &[&str]| repo.git_in(d, a);
     let all = parse(&git(&["worktree", "list", "--porcelain"])?);
     let prunable = all.iter().filter(|w| w.prunable).count();
     let live: Vec<_> = all.iter().filter(|w| !w.prunable && !w.bare).collect();
     if live.len() < 2 {
         return None;
     }
-    let root = git(&["rev-parse", "--show-toplevel"]).unwrap_or_default();
     let merged: Vec<String> = git(&["branch", "--merged", def, "--format=%(refname:short)"])
         .unwrap_or_default()
         .lines()
@@ -168,7 +185,7 @@ fn worktrees_section(def: &str) -> Option<String> {
         rows.push(Row {
             path: w.path.clone(),
             branch: w.branch.clone().unwrap_or_else(|| "(detached)".into()),
-            current: w.path == root,
+            current: w.path == *root,
             ahead_behind: ab,
             dirty: git_in(&w.path, &["status", "--porcelain"]).map(|s| s.lines().count()),
             age: git_in(&w.path, &["log", "-1", "--format=%cr"]).unwrap_or_default(),
@@ -185,13 +202,34 @@ fn worktrees_section(def: &str) -> Option<String> {
 ///
 /// # Errors
 /// [`Fail::Failed`] (exit 2) when the repository, the session files or the number cannot be read.
-pub fn run(o: &Opts) -> Result<String, Fail> {
-    enter_root().map_err(Fail::Failed)?;
-    crate::check_session_files().map_err(Fail::Failed)?;
+pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
+    let root = &repo.root;
+    let git = |a: &[&str]| repo.git(a);
+    repo.check_session_files().map_err(Fail::Failed)?;
+    let repos = sync_repos();
+    let home = std::env::var("HOME").unwrap_or_default();
+    // The ssh checks run while everything else does; they are joined last.
+    let ssh: Vec<_> = o
+        .hosts
+        .iter()
+        .map(|h| {
+            valid_host(h).then(|| {
+                let (h, script) = (h.clone(), remote_script(&repos, &home));
+                std::thread::spawn(move || ssh_check(&h, &script))
+            })
+        })
+        .collect();
     let mut out = String::new();
-    let next_text = std::fs::read_to_string(NEXT).ok();
-    let n = number().map_err(|e| Fail::Failed(format!("cannot number the session: {e}")))?;
-    let prev = latest_log();
+    let next_text = std::fs::read_to_string(repo.path(NEXT)).ok();
+    // Fetch first: `number()` counts remote session branches, which must be current.
+    let has_upstream = git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
+    let fetch_failed = has_upstream && repo.fetch(None).is_err();
+    let br = repo
+        .git_res(&["branch", "--show-current"])
+        .map_err(|e| Fail::Failed(format!("cannot number the session: {e}")))?;
+    let n = number_on(repo, &br)
+        .map_err(|e| Fail::Failed(format!("cannot number the session: {e}")))?;
+    let prev = repo.latest_log();
     let last = next_text.as_deref().and_then(crate::last_save);
     let prev_desc = match (&prev, last) {
         (Some(l), _) => {
@@ -212,8 +250,8 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
     );
 
     let _ = writeln!(out, "\n## SYNC");
-    if git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some() {
-        if git_res(&["fetch", "-q"]).is_err() {
+    if has_upstream {
+        if fetch_failed {
             let _ = writeln!(out, "fetch failed (numbers may be stale)");
         }
         let st = first_line(git(&["status", "-sb"]));
@@ -227,17 +265,17 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
     } else {
         let _ = writeln!(out, "(no upstream)");
     }
-    let br = git(&["branch", "--show-current"]).unwrap_or_default();
     let def = git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
         .unwrap_or_else(|| "origin/main".into());
-    let def = if git(&["rev-parse", "-q", "--verify", &def]).is_some() {
-        def
+    // `Some(true)` once verified; the `origin/master` fallback is verified only if it is needed.
+    let (def, known) = if git(&["rev-parse", "-q", "--verify", &def]).is_some() {
+        (def, Some(true))
     } else {
-        "origin/master".into()
+        ("origin/master".to_string(), None)
     };
     if !br.is_empty()
         && br != split_default(&def).1
-        && git(&["rev-parse", "-q", "--verify", &def]).is_some()
+        && known.unwrap_or_else(|| git(&["rev-parse", "-q", "--verify", &def]).is_some())
     {
         let _ = writeln!(out, "\n## NOT ON DEFAULT BRANCH ({br}) vs {def}");
         if let Some(stat) = git(&["diff", "--stat", &def, "--", NEXT]).filter(|s| !s.is_empty()) {
@@ -252,7 +290,7 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
         }
     }
 
-    if let Some(w) = worktrees_section(&def) {
+    if let Some(w) = worktrees_section(repo, &def) {
         let _ = writeln!(out, "\n## WORKTREES\n{}", w.trim_end());
     }
 
@@ -279,7 +317,7 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
             .as_deref()
             .is_none_or(|t| !t.to_lowercase().contains("decisions"));
         if lacks {
-            if let Ok(t) = std::fs::read_to_string(format!("{SD}/{file}")) {
+            if let Ok(t) = std::fs::read_to_string(repo.path(&format!("{SD}/{file}"))) {
                 let d = decisions_section(&t, 30);
                 if !d.is_empty() {
                     let _ = writeln!(
@@ -293,25 +331,48 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
 
     if o.git {
         let _ = writeln!(out, "\n## GIT");
-        let _ = writeln!(out, "{}", git_or_marker(&["log", "--oneline", "-5"]));
-        for l in git_or_marker(&["status", "-s"]).lines().take(15) {
+        let _ = writeln!(out, "{}", repo.git_or_marker(&["log", "--oneline", "-5"]));
+        for l in repo.git_or_marker(&["status", "-s"]).lines().take(15) {
             let _ = writeln!(out, "{l}");
         }
     }
 
-    let repos = sync_repos();
     let _ = writeln!(out, "\n## WORKSPACE");
-    for r in &repos {
-        git_in(r, &["fetch", "-q"]);
+    // The current repo was fetched above; fetch the others, and read their status, in parallel.
+    // Results are joined in input order so the text does not depend on which finishes first.
+    let here = root.canonicalize().ok();
+    let (rows, hooks) = std::thread::scope(|s| {
+        let rows: Vec<_> = repos
+            .iter()
+            .map(|r| {
+                let done =
+                    has_upstream && here.is_some() && root.join(r).canonicalize().ok() == here;
+                s.spawn(move || {
+                    let failed = !done && repo.fetch(Some(r)).is_err();
+                    (failed, first_line(repo.git_in(r, &["status", "-sb"])))
+                })
+            })
+            .collect();
+        let hooks = repos
+            .iter()
+            .find(|r| r.ends_with("/projects"))
+            .map(|r| s.spawn(move || repo.git_in(r, &["config", "core.hooksPath"])));
+        (
+            rows.into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            hooks.map(|h| h.join().unwrap_or_default()),
+        )
+    });
+    for (r, (failed, st)) in repos.iter().zip(&rows) {
         let name = r.rsplit('/').next().unwrap_or(r);
-        let _ = writeln!(
-            out,
-            "{name:<8} {}",
-            first_line(git_in(r, &["status", "-sb"]))
-        );
+        let _ = writeln!(out, "{name:<8} {st}");
+        if *failed {
+            let _ = writeln!(out, "fetch failed: {name}");
+        }
     }
-    if let Some(r) = repos.iter().find(|r| r.ends_with("/projects")) {
-        let hp = git_in(r, &["config", "core.hooksPath"]).unwrap_or_else(|| "UNSET".into());
+    if let Some(hp) = hooks {
+        let hp = hp.unwrap_or_else(|| "UNSET".into());
         let _ = writeln!(
             out,
             "hooksPath={hp}{}",
@@ -322,18 +383,13 @@ pub fn run(o: &Opts) -> Result<String, Fail> {
             }
         );
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    for h in &o.hosts {
+    for (h, job) in o.hosts.iter().zip(ssh) {
         let _ = writeln!(out, "\n## {}", h.to_uppercase());
-        if !valid_host(h) {
+        let Some(job) = job else {
             let _ = writeln!(out, "(invalid host name, not contacted)");
             continue;
-        }
-        let script = remote_script(&repos, &home);
-        match crate::run(
-            "timeout",
-            &["20", "ssh", "-o", "ConnectTimeout=6", "--", h, &script],
-        ) {
+        };
+        match job.join().unwrap_or_default() {
             Some(t) => {
                 let _ = writeln!(out, "{t}");
             }

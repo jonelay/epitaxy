@@ -1,26 +1,33 @@
 //! `session-save`: `gather` prints what a handoff needs; `finish` verifies and commits it.
 
-use crate::{Fail, NEXT, SD, enter_root, git, git_res, number, run};
+use crate::{Fail, NEXT, Repo, SD, number, run};
 use std::fmt::Write;
 
 /// Print the handoff inputs: number, current handoff, commits since the last save, issues.
 /// Never writes. `prune` adds the prune dry run.
-pub fn gather(prune: bool) -> Result<String, Fail> {
-    enter_root().map_err(Fail::Failed)?;
-    let fetched = git_res(&["fetch", "-q"]);
-    let has = |f: &str| std::path::Path::new(&format!("{SD}/{f}")).exists();
-    crate::check_session_files().map_err(Fail::Failed)?;
+pub fn gather(repo: &Repo, prune: bool) -> Result<String, Fail> {
+    let git = |a: &[&str]| repo.git(a);
+    // Like `start`, fetch only when the branch tracks something; a repo with no remote has nothing to fetch.
+    let fetched = if git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some() {
+        repo.fetch(None).map(|_| ())
+    } else {
+        Ok(())
+    };
+    let has = |f: &str| repo.path(&format!("{SD}/{f}")).exists();
+    repo.check_session_files().map_err(Fail::Failed)?;
     let mut o = String::new();
     let _ = writeln!(
         o,
         "## NUMBER\nN={}  (greatest of Session:, logs, session branches, plus one)",
-        number().map_err(Fail::Failed)?
+        number(repo).map_err(Fail::Failed)?
     );
     if fetched.is_err() {
         let _ = writeln!(o, "fetch failed (numbers may be stale)");
     }
     for f in ["CLAUDE.md", "AGENTS.md"] {
-        if std::fs::read_to_string(f).is_ok_and(|t| t.to_lowercase().contains("handoff override")) {
+        if std::fs::read_to_string(repo.path(f))
+            .is_ok_and(|t| t.to_lowercase().contains("handoff override"))
+        {
             let _ = writeln!(
                 o,
                 "## RULES\nproject rules in {f} mention a handoff override: read that section first"
@@ -33,26 +40,26 @@ pub fn gather(prune: bool) -> Result<String, Fail> {
             let _ = writeln!(o, "has {SD}/{f}");
         }
     }
-    if let Ok(t) = std::fs::read_to_string(format!("{SD}/session-log.md")) {
+    if let Ok(t) = std::fs::read_to_string(repo.path(&format!("{SD}/session-log.md"))) {
         if let Some(l) = t.lines().find(|l| l.contains("Last context save")) {
             let _ = writeln!(o, "{l}");
         }
     }
-    if let Ok(t) = std::fs::read_to_string(NEXT) {
+    if let Ok(t) = std::fs::read_to_string(repo.path(NEXT)) {
         let _ = writeln!(o, "## NEXT-SESSION.md\n{}", t.trim_end());
     }
-    if let Ok(t) = std::fs::read_to_string(format!("{SD}/backlog.md")) {
+    if let Ok(t) = std::fs::read_to_string(repo.path(&format!("{SD}/backlog.md"))) {
         let _ = writeln!(o, "## backlog.md\n{}", t.trim_end());
     }
     let _ = writeln!(
         o,
         "## GIT\n{}",
-        crate::git_or_marker(&["log", "--oneline", "-15"])
+        repo.git_or_marker(&["log", "--oneline", "-15"])
     );
     if let Some(base) = git(&["log", "-1", "--format=%H", "--", NEXT]).filter(|b| !b.is_empty()) {
         let range = format!("{base}..HEAD");
         let _ = writeln!(o, "-- since last save ({}):", &base[..7.min(base.len())]);
-        let log = crate::git_or_marker(&["log", "--oneline", &range]);
+        let log = repo.git_or_marker(&["log", "--oneline", &range]);
         let all: Vec<&str> = log.lines().collect();
         let _ = writeln!(o, "{}", all[..all.len().min(25)].join("\n"));
         if all.len() > 25 {
@@ -62,7 +69,7 @@ pub fn gather(prune: bool) -> Result<String, Fail> {
                 all.len() - 25
             );
         }
-        let stat = crate::git_or_marker(&["diff", "--stat", &range]);
+        let stat = repo.git_or_marker(&["diff", "--stat", &range]);
         let lines: Vec<&str> = stat.lines().collect();
         let from = lines.len().saturating_sub(25);
         let _ = writeln!(o, "{}", lines[from..].join("\n"));
@@ -70,19 +77,19 @@ pub fn gather(prune: bool) -> Result<String, Fail> {
     let _ = writeln!(
         o,
         "-- status:\n{}",
-        crate::git_or_marker(&["status", "-sb"])
+        repo.git_or_marker(&["status", "-sb"])
             .lines()
             .take(20)
             .collect::<Vec<_>>()
             .join("\n")
     );
-    if run("sh", &["-c", "command -v ent"]).is_some()
+    if repo.run("sh", &["-c", "command -v ent"]).is_some()
         && git(&["rev-parse", "-q", "--verify", "origin/entomologist-data"]).is_some()
     {
         let _ = writeln!(
             o,
             "## ENT issues\n{}",
-            run("ent", &["list"])
+            repo.run("ent", &["list"])
                 .unwrap_or_default()
                 .lines()
                 .take(40)
@@ -99,6 +106,7 @@ pub fn gather(prune: bool) -> Result<String, Fail> {
             // Exit 1 is a report, not a failure (prune § exit codes); keep stdout and stderr.
             let r = std::process::Command::new("timeout")
                 .args(["90", &p])
+                .current_dir(&repo.root)
                 .stdin(std::process::Stdio::null())
                 .output();
             let (code, t) = match r {
@@ -139,30 +147,39 @@ fn prune_script(home: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// Verify the written session files, update `session-log.md`, and commit them.
-/// Returns the paths report, or an error with the exit code to use.
-pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
+/// The value checks of [`finish`], which need no repository.
+///
+/// # Errors
+/// [`Fail::Refused`] for a slug outside `[a-z0-9-]+` or a date not shaped `YYYY-MM-DD`.
+pub fn check_finish_args(slug: &str, date: Option<&str>) -> Result<(), Fail> {
     if !crate::valid_slug(slug) {
         return Err(Fail::Refused(format!("bad slug '{slug}': use [a-z0-9-]+")));
     }
     if let Some(d) = date.filter(|d| !crate::valid_date(d)) {
         return Err(Fail::Refused(format!("bad date '{d}': use YYYY-MM-DD")));
     }
-    enter_root().map_err(Fail::Failed)?;
+    Ok(())
+}
+
+/// Verify the written session files, update `session-log.md`, and commit them.
+/// Returns the paths report, or an error with the exit code to use.
+pub fn finish(repo: &Repo, nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
+    check_finish_args(slug, date)?;
     let date = match date {
         Some(d) => d.to_string(),
         None => run("date", &["+%F"]).ok_or_else(|| Fail::Failed("cannot read the date".into()))?,
     };
     let file = format!("session-{nn:02}-{slug}-{date}.md");
     let fail = |m: String| Err(Fail::Refused(m));
-    if !std::path::Path::new(&format!("{SD}/{file}")).exists() {
+    if !repo.path(&format!("{SD}/{file}")).exists() {
         return fail(format!("missing {SD}/{file}"));
     }
-    let next = std::fs::read_to_string(NEXT).map_err(|e| Fail::Refused(format!("{NEXT}: {e}")))?;
+    let next = std::fs::read_to_string(repo.path(NEXT))
+        .map_err(|e| Fail::Refused(format!("{NEXT}: {e}")))?;
     if next.lines().nth(1) != Some(&format!("Session: {nn}")) {
         return fail(format!("{NEXT} line 2 must be 'Session: {nn}'"));
     }
-    let cur = number().map_err(Fail::Failed)?;
+    let cur = number(repo).map_err(Fail::Failed)?;
     if cur > nn + 1 {
         return fail(format!(
             "number moved: another session passed {nn} (next free {})",
@@ -177,13 +194,15 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
     let mut files = vec![format!("{SD}/{file}"), NEXT.to_string()];
     for f in ["backlog.md", "design-decisions.md"] {
         let p = format!("{SD}/{f}");
-        let st = git_res(&["status", "--porcelain", "--", &p]).map_err(Fail::Failed)?;
+        let st = repo
+            .git_res(&["status", "--porcelain", "--", &p])
+            .map_err(Fail::Failed)?;
         if !st.is_empty() {
             files.push(p);
         }
     }
     let logp = format!("{SD}/session-log.md");
-    let orig_log = std::fs::read_to_string(&logp).ok();
+    let orig_log = std::fs::read_to_string(repo.path(&logp)).ok();
     let mut new_log = None;
     if let Some(t) = &orig_log {
         let mut lines: Vec<String> = t.lines().map(String::from).collect();
@@ -206,13 +225,15 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
     // Rerun after a save: every named file is tracked and clean, and the log needs no change.
     let mut status = vec!["status", "--porcelain"];
     status.extend_from_slice(&pathspec);
-    let dirty = git_res(&status).map_err(Fail::Failed)?;
+    let dirty = repo.git_res(&status).map_err(Fail::Failed)?;
     if dirty.is_empty() && new_log.as_ref() == orig_log.as_ref() {
         return Err(Fail::Refused(format!(
             "already saved: session {nn} files are committed and unchanged"
         )));
     }
-    let staged = git_res(&["diff", "--cached", "--name-only", "-z"]).map_err(Fail::Failed)?;
+    let staged = repo
+        .git_res(&["diff", "--cached", "--name-only", "-z"])
+        .map_err(Fail::Failed)?;
     let stray: Vec<&str> = staged
         .split('\0')
         .filter(|p| !p.is_empty() && !files.iter().any(|f| f == p))
@@ -224,28 +245,28 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
         )));
     }
     if let Some(t) = &new_log {
-        std::fs::write(&logp, t).map_err(|e| Fail::Failed(e.to_string()))?;
+        std::fs::write(repo.path(&logp), t).map_err(|e| Fail::Failed(e.to_string()))?;
     }
     let undo = |e: String| {
         if let Some(t) = &orig_log {
-            let _ = std::fs::write(&logp, t);
+            let _ = std::fs::write(repo.path(&logp), t);
         }
         let mut reset = vec!["reset", "-q"];
         reset.extend_from_slice(&pathspec);
-        let _ = git_res(&reset);
+        let _ = repo.git_res(&reset);
         Fail::Failed(format!("{e}\n(session-log.md restored, files unstaged)"))
     };
     let mut add = vec!["add"];
     add.extend_from_slice(&pathspec);
-    git_res(&add).map_err(undo)?;
+    repo.git_res(&add).map_err(undo)?;
     let msg = format!("session {nn}: {slug}");
     let mut commit = vec!["commit", "-q", "-m", &msg];
     commit.extend_from_slice(&pathspec);
-    git_res(&commit).map_err(undo)?;
+    repo.git_res(&commit).map_err(undo)?;
     let _ = writeln!(
         o,
         "{}\npaths:",
-        git(&["log", "-1", "--oneline"]).unwrap_or_default()
+        repo.git(&["log", "-1", "--oneline"]).unwrap_or_default()
     );
     for f in &files {
         let _ = writeln!(o, "  {f}");
@@ -256,6 +277,7 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
 #[cfg(test)]
 mod tests {
     use super::{finish, prune_script};
+    use crate::Repo;
 
     #[test]
     fn prune_unavailable_has_a_reason() {
@@ -269,13 +291,13 @@ mod tests {
 
     #[test]
     fn finish_refuses_bad_slug_and_date() {
-        let e = finish(1, "../x", None).unwrap_err();
+        let e = finish(&Repo::at("."), 1, "../x", None).unwrap_err();
         assert_eq!(e.code(), 1);
         assert!(e.to_string().contains("bad slug"), "{e}");
-        let e = finish(1, "a|b", Some("2026-01-01")).unwrap_err();
+        let e = finish(&Repo::at("."), 1, "a|b", Some("2026-01-01")).unwrap_err();
         assert_eq!(e.code(), 1);
         assert!(e.to_string().contains("bad slug"), "{e}");
-        let e = finish(1, "ok", Some("2026/01/01")).unwrap_err();
+        let e = finish(&Repo::at("."), 1, "ok", Some("2026/01/01")).unwrap_err();
         assert_eq!(e.code(), 1);
         assert!(e.to_string().contains("bad date"), "{e}");
     }

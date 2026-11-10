@@ -1,5 +1,4 @@
-//! Shared scratch-repository helpers. Each test binary runs one test, so setting process-wide
-//! environment and working directory here is safe.
+//! Shared scratch-repository helpers. Tests here never change the working directory; the git environment is set once per binary.
 #![allow(dead_code)]
 
 use std::path::Path;
@@ -7,12 +6,16 @@ use std::process::Command;
 
 /// Make git ignore the host's global and system config (hooksPath, gpgsign, identity).
 pub fn isolate_git() {
-    // SAFETY: called at the start of a single-test binary, before any thread reads the environment.
-    unsafe {
-        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::set_var("GIT_TERMINAL_PROMPT", "0");
-    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // Every test calls this first, so no test thread reads the environment before it is set.
+    ONCE.call_once(|| {
+        // SAFETY: runs once, before any test body spawns a process or thread of its own.
+        unsafe {
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+        }
+    });
 }
 
 /// Run git in `dir`; panics with git's stderr on failure.

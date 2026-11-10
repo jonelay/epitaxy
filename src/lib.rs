@@ -2,7 +2,7 @@
 //! rule and the filename parsers. Everything derivable from git and `notes/sessions/` lives
 //! here so the binaries stay thin and the model writes only what needs judgment.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub mod render;
@@ -43,26 +43,38 @@ impl std::fmt::Display for Fail {
 
 impl std::error::Error for Fail {}
 
-/// Run a program and return its trimmed stdout, or `None` if it fails to start or exits nonzero.
-pub fn run(prog: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(prog)
-        .args(args)
+/// Run a program in `dir` (the current directory when `None`) and return its trimmed stdout,
+/// or `None` if it fails to start or exits nonzero.
+fn run_in(prog: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
+    let mut c = Command::new(prog);
+    c.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    let out = c.output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Like [`run`], but a failure carries the last lines of stderr (stdout if stderr is empty).
-pub fn run_res(prog: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{prog}: {e}"))?;
+/// Run a program and return its trimmed stdout, or `None` if it fails to start or exits nonzero.
+pub fn run(prog: &str, args: &[&str]) -> Option<String> {
+    run_in(prog, args, None)
+}
+
+/// Like [`run`] in `dir`, but a failure carries the last lines of stderr (stdout if stderr is empty).
+fn run_res_in(prog: &str, args: &[&str], dir: Option<&Path>) -> Result<String, String> {
+    let mut c = Command::new(prog);
+    c.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    let out = c.output().map_err(|e| format!("{prog}: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string());
     }
@@ -79,30 +91,104 @@ pub fn run_res(prog: &str, args: &[&str]) -> Result<String, String> {
     ))
 }
 
-/// Run `git` with `args`, keeping stderr on failure; see [`run_res`].
-pub fn git_res(args: &[&str]) -> Result<String, String> {
-    run_res("git", args)
+/// A git repository (or worktree) root. Every git call and file read of the session tools goes
+/// through one, so nothing depends on the process working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    /// The top-level directory of the work tree.
+    pub root: PathBuf,
 }
 
-/// Run `git` with `args`; see [`run`].
-pub fn git(args: &[&str]) -> Option<String> {
-    run("git", args)
-}
+impl Repo {
+    /// A repository rooted at `root`, taken as given (no git call).
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Repo { root: root.into() }
+    }
 
-/// Run `git -C dir` with `args`; see [`run`].
-pub fn git_in(dir: &str, args: &[&str]) -> Option<String> {
-    let mut v = vec!["-C", dir];
-    v.extend_from_slice(args);
-    git(&v)
-}
+    /// The repository containing the process working directory.
+    ///
+    /// # Errors
+    /// The directory is not inside a git work tree.
+    pub fn discover() -> Result<Self, String> {
+        let top = run("git", &["rev-parse", "--show-toplevel"]).ok_or("not a git repository")?;
+        Ok(Repo::at(top))
+    }
 
-/// Change into the repository root and return it.
-pub fn enter_root() -> Result<PathBuf, String> {
-    let top = git(&["rev-parse", "--show-toplevel"]).ok_or("not a git repository")?;
-    std::env::set_current_dir(&top).map_err(|e| e.to_string())?;
-    Ok(PathBuf::from(top))
-}
+    /// `rel` resolved against the root.
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
 
+    /// Run a program with the root as its working directory; see [`run`].
+    pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+        run_in(prog, args, Some(&self.root))
+    }
+
+    /// Run `git` with `args` in the root, keeping the last lines of stderr
+    /// (stdout if stderr is empty) on failure.
+    pub fn git_res(&self, args: &[&str]) -> Result<String, String> {
+        run_res_in("git", args, Some(&self.root))
+    }
+
+    /// Run `git` with `args` in the root; see [`run`].
+    pub fn git(&self, args: &[&str]) -> Option<String> {
+        self.run("git", args)
+    }
+
+    /// Run `git -C dir` with `args`; a relative `dir` is relative to the root. See [`run`].
+    pub fn git_in(&self, dir: &str, args: &[&str]) -> Option<String> {
+        let mut v = vec!["-C", dir];
+        v.extend_from_slice(args);
+        self.git(&v)
+    }
+
+    /// Output of `git args`, or the marker `(git failed)` for display-only sections.
+    pub fn git_or_marker(&self, args: &[&str]) -> String {
+        self.git(args).unwrap_or_else(|| "(git failed)".into())
+    }
+
+    /// `git fetch -q` in `dir` (the root when `None`; a relative `dir` is relative to the root),
+    /// killed after 20 s. Any failure is an `Err`, including a timeout.
+    ///
+    /// # Errors
+    /// The fetch failed, timed out or could not start.
+    pub fn fetch(&self, dir: Option<&str>) -> Result<String, String> {
+        let mut args = vec!["20", "git"];
+        if let Some(d) = dir {
+            args.extend(["-C", d]);
+        }
+        args.extend(["fetch", "-q"]);
+        run_res_in("timeout", &args, Some(&self.root))
+    }
+
+    /// Highest `session-NN-*.md` log in `notes/sessions/`, as parsed by [`parse_log`].
+    pub fn latest_log(&self) -> Option<LogFile> {
+        let mut best: Option<LogFile> = None;
+        for e in std::fs::read_dir(self.path(SD)).ok()?.flatten() {
+            let f = e.file_name().to_string_lossy().to_string();
+            if let Some(p) = parse_log(&f) {
+                if best.as_ref().is_none_or(|b| p.number > b.number) {
+                    best = Some(p);
+                }
+            }
+        }
+        best
+    }
+
+    /// Refuse to continue when the repository has no session files: probably the wrong directory.
+    ///
+    /// # Errors
+    /// None of `NEXT-SESSION.md`, `session-log.md` or a `session-NN` log exists.
+    pub fn check_session_files(&self) -> Result<(), String> {
+        let has = |f: &str| self.path(&format!("{SD}/{f}")).exists();
+        if has("NEXT-SESSION.md") || has("session-log.md") || self.latest_log().is_some() {
+            return Ok(());
+        }
+        Err(format!(
+            "STOP: no {SD}/NEXT-SESSION.md, session-log.md or session-NN files — probably the wrong cwd. Confirm with the user."
+        ))
+    }
+}
 fn leading_number(s: &str) -> Option<u32> {
     let d: String = s.chars().take_while(char::is_ascii_digit).collect();
     d.parse().ok()
@@ -213,36 +299,29 @@ pub fn branch_number(name: &str) -> Option<u32> {
     leading_number(&name[i + 8..])
 }
 
-/// Highest `session-NN-*.md` log in `notes/sessions/`, as parsed by [`parse_log`].
-pub fn latest_log() -> Option<LogFile> {
-    let mut best: Option<LogFile> = None;
-    for e in std::fs::read_dir(SD).ok()?.flatten() {
-        let f = e.file_name().to_string_lossy().to_string();
-        if let Some(p) = parse_log(&f) {
-            if best.as_ref().is_none_or(|b| p.number > b.number) {
-                best = Some(p);
-            }
-        }
-    }
-    best
-}
-
 /// The next session number: one more than the greatest of the handoff's `Session:`, the
 /// highest log, and the highest `session-NN` branch (local and remote) other than the current
 /// one. Each source only raises the number.
 ///
 /// # Errors
 /// A git failure is an error: a silent default would hand out a number that may be taken.
-pub fn number() -> Result<u32, String> {
-    let mut n = std::fs::read_to_string(NEXT)
+pub fn number(repo: &Repo) -> Result<u32, String> {
+    number_on(repo, &repo.git_res(&["branch", "--show-current"])?)
+}
+
+/// [`number`] for a caller that already knows the current branch name (`cur`, empty when detached).
+///
+/// # Errors
+/// As [`number`].
+pub fn number_on(repo: &Repo, cur: &str) -> Result<u32, String> {
+    let mut n = std::fs::read_to_string(repo.path(NEXT))
         .ok()
         .and_then(|t| last_save(&t))
         .unwrap_or(0);
-    if let Some(l) = latest_log() {
+    if let Some(l) = repo.latest_log() {
         n = n.max(l.number);
     }
-    let cur = git_res(&["branch", "--show-current"])?;
-    let list = git_res(&[
+    let list = repo.git_res(&[
         "for-each-ref",
         "--format=%(refname)",
         "refs/heads",
@@ -258,22 +337,6 @@ pub fn number() -> Result<u32, String> {
         }
     }
     Ok(n.saturating_add(1))
-}
-
-/// Output of `git args`, or the marker `(git failed)` for display-only sections.
-pub fn git_or_marker(args: &[&str]) -> String {
-    git(args).unwrap_or_else(|| "(git failed)".into())
-}
-
-/// Refuse to continue when the repository has no session files: probably the wrong directory.
-pub fn check_session_files() -> Result<(), String> {
-    let has = |f: &str| std::path::Path::new(&format!("{SD}/{f}")).exists();
-    if has("NEXT-SESSION.md") || has("session-log.md") || latest_log().is_some() {
-        return Ok(());
-    }
-    Err(format!(
-        "STOP: no {SD}/NEXT-SESSION.md, session-log.md or session-NN files — probably the wrong cwd. Confirm with the user."
-    ))
 }
 
 /// The branch name in a full ref: `refs/heads/x` gives `x`, `refs/remotes/<remote>/x` gives `x`.
