@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "Start and save coding-agent sessions from git-tracked notes, in one call each."
 license = "MIT OR Apache-2.0"
+publish = false
 
 [lib]
 name = "session"

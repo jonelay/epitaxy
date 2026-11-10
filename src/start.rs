@@ -3,6 +3,11 @@
 use crate::{Fail, NEXT, Repo, SD, decisions_section, number_on};
 use std::fmt::Write;
 
+/// Most handoff lines printed (the handoff target is 60); the rest is cut with a marker.
+const HANDOFF_LINES: usize = 100;
+/// Most handoff bytes printed, so one huge line cannot flood the report.
+const HANDOFF_BYTES: usize = 12_000;
+
 /// Options for [`run`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Opts {
@@ -14,7 +19,7 @@ pub struct Opts {
 
 /// Repositories whose sync state is reported: `$SESSION_SYNC_REPOS` (colon-separated) or the
 /// shared workspace repos.
-pub fn sync_repos() -> Vec<String> {
+pub(crate) fn sync_repos() -> Vec<String> {
     if let Ok(v) = std::env::var("SESSION_SYNC_REPOS") {
         return v
             .split(':')
@@ -37,6 +42,15 @@ fn first_line(s: Option<String>) -> String {
 }
 
 /// Whether `h` is a plain host name: `[A-Za-z0-9._-]+`, not starting with `-` (an ssh option).
+///
+/// # Examples
+///
+/// ```
+/// use session::start::valid_host;
+/// assert!(valid_host("box") && valid_host("box.lan"));
+/// assert!(!valid_host("-oProxyCommand=x"), "would be read as an ssh option");
+/// assert!(!valid_host("h;rm") && !valid_host("u@h") && !valid_host(""));
+/// ```
 pub fn valid_host(h: &str) -> bool {
     !h.is_empty()
         && !h.starts_with('-')
@@ -45,13 +59,13 @@ pub fn valid_host(h: &str) -> bool {
 }
 
 /// Quote `s` as one POSIX shell word.
-pub fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The remote shell snippet that reports each repo's sync state. A repo under `home` is
 /// addressed as `"$HOME"/<relative path>` so the remote home applies; any other path is used as is.
-pub fn remote_script(repos: &[String], home: &str) -> String {
+pub(crate) fn remote_script(repos: &[String], home: &str) -> String {
     repos
         .iter()
         .map(|r| {
@@ -136,7 +150,10 @@ pub fn default_branch_handoff(
         (Some(o), Some(t), _) if t <= o => format!(
             "{def} handoff suppressed (Session: {t}, this branch's is {o}); diff: {summary}"
         ),
-        (_, _, Some(text)) => format!("{stat}\n-- {def} handoff:\n{text}"),
+        (_, _, Some(text)) => format!(
+            "{stat}\n-- {def} handoff:\n{}",
+            crate::render::cap(text, HANDOFF_LINES, HANDOFF_BYTES, &format!("{def}:{NEXT}"))
+        ),
         _ => format!("{stat}\n({def} has no handoff)"),
     }
 }
@@ -189,7 +206,7 @@ fn worktrees_section(repo: &Repo, def: &str) -> Option<String> {
             ahead_behind: ab,
             dirty: git_in(&w.path, &["status", "--porcelain"]).map(|s| s.lines().count()),
             age: git_in(&w.path, &["log", "-1", "--format=%cr"]).unwrap_or_default(),
-            last_save: std::fs::read_to_string(format!("{}/{NEXT}", w.path))
+            last_save: crate::read_lossy(format!("{}/{NEXT}", w.path))
                 .ok()
                 .and_then(|t| crate::last_save(&t)),
         });
@@ -205,9 +222,36 @@ fn worktrees_section(repo: &Repo, def: &str) -> Option<String> {
 pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
     let root = &repo.root;
     let git = |a: &[&str]| repo.git(a);
-    repo.check_session_files().map_err(Fail::Failed)?;
+    repo.check_session_files()?;
     let repos = sync_repos();
     let home = std::env::var("HOME").unwrap_or_default();
+    let has_upstream = git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
+    let home_path = std::path::Path::new(&home);
+    let in_cc = !home.is_empty()
+        && root
+            .canonicalize()
+            .ok()
+            .zip(home_path.join("projects").canonicalize().ok())
+            .is_some_and(|(r, cc)| r.starts_with(cc));
+    // The WORKSPACE rows describe `~/projects`; elsewhere they are noise unless the list was asked for.
+    let show_ws = in_cc || std::env::var_os("SESSION_SYNC_REPOS").is_some();
+    let here = root.canonicalize().ok();
+    // Start every other repo's fetch now: they overlap with the current repo's fetch, the
+    // numbering and the ssh checks, and are joined at the WORKSPACE section. A repo that is the
+    // current one (fetched below) is skipped.
+    let fan: Vec<_> = repos
+        .iter()
+        .map(|r| {
+            let done = has_upstream && here.is_some() && root.join(r).canonicalize().ok() == here;
+            (show_ws && !done).then(|| {
+                let (repo, r) = (repo.clone(), r.clone());
+                std::thread::spawn(move || {
+                    let failed = repo.fetch(Some(&r)).is_err();
+                    (failed, first_line(repo.git_in(&r, &["status", "-sb"])))
+                })
+            })
+        })
+        .collect();
     // The ssh checks run while everything else does; they are joined last.
     let ssh: Vec<_> = o
         .hosts
@@ -220,9 +264,12 @@ pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
         })
         .collect();
     let mut out = String::new();
-    let next_text = std::fs::read_to_string(repo.path(NEXT)).ok();
-    // Fetch first: `number()` counts remote session branches, which must be current.
-    let has_upstream = git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
+    let (next_text, next_err) = match crate::read_lossy(repo.path(NEXT)) {
+        Ok(t) => (Some(t), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    // Fetch before numbering: `number()` counts remote session branches, which must be current.
     let fetch_failed = has_upstream && repo.fetch(None).is_err();
     let br = repo
         .git_res(&["branch", "--show-current"])
@@ -243,11 +290,22 @@ pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
         (None, Some(l)) => format!("{l}"),
         (None, None) => "none found".into(),
     };
-    let _ = writeln!(out, "This is Session {n}. Previous session: {prev_desc}.");
-    let _ = writeln!(
-        out,
-        "(`Session:` in the handoff is the last save; this number is that plus one, checked against logs and session branches.)"
-    );
+    if let Some(a) = crate::addendum_of(repo, &br) {
+        let _ = writeln!(
+            out,
+            "Addendum to session {a}. Previous session: {prev_desc}."
+        );
+        let _ = writeln!(
+            out,
+            "(Branch `{br}` is an addendum branch: keep number {a}, edit its log and NEXT-SESSION.md in place; `session-save finish {a} <slug>` commits it as an addendum.)"
+        );
+    } else {
+        let _ = writeln!(out, "This is Session {n}. Previous session: {prev_desc}.");
+        let _ = writeln!(
+            out,
+            "(`Session:` in the handoff is the last save; this number is that plus one, checked against logs and session branches.)"
+        );
+    }
 
     let _ = writeln!(out, "\n## SYNC");
     if has_upstream {
@@ -298,15 +356,21 @@ pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
     match &next_text {
         Some(t) => {
             let (shown, rep) = crate::render::render(t);
-            let _ = writeln!(out, "{}", shown.trim_end());
+            let _ = writeln!(
+                out,
+                "{}",
+                crate::render::cap(&shown, HANDOFF_LINES, HANDOFF_BYTES, NEXT)
+            );
             if let Some(m) = crate::render::marker(&rep, NEXT) {
                 let _ = writeln!(out, "{m}");
             }
         }
         None => {
+            let what =
+                next_err.map_or_else(|| "missing".to_string(), |e| format!("unreadable: {e}"));
             let _ = writeln!(
                 out,
-                "(missing; newest log: {})",
+                "({what}; newest log: {})",
                 prev.as_ref().map_or("none", |l| &l.file)
             );
         }
@@ -317,7 +381,7 @@ pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
             .as_deref()
             .is_none_or(|t| !t.to_lowercase().contains("decisions"));
         if lacks {
-            if let Ok(t) = std::fs::read_to_string(repo.path(&format!("{SD}/{file}"))) {
+            if let Ok(t) = crate::read_lossy(repo.path(&format!("{SD}/{file}"))) {
                 let d = decisions_section(&t, 30);
                 if !d.is_empty() {
                     let _ = writeln!(
@@ -337,51 +401,40 @@ pub fn run(repo: &Repo, o: &Opts) -> Result<String, Fail> {
         }
     }
 
-    let _ = writeln!(out, "\n## WORKSPACE");
-    // The current repo was fetched above; fetch the others, and read their status, in parallel.
-    // Results are joined in input order so the text does not depend on which finishes first.
-    let here = root.canonicalize().ok();
-    let (rows, hooks) = std::thread::scope(|s| {
+    if show_ws {
+        let _ = writeln!(out, "\n## WORKSPACE");
+        // Joined in input order so the text does not depend on which fetch finishes first.
         let rows: Vec<_> = repos
             .iter()
-            .map(|r| {
-                let done =
-                    has_upstream && here.is_some() && root.join(r).canonicalize().ok() == here;
-                s.spawn(move || {
-                    let failed = !done && repo.fetch(Some(r)).is_err();
-                    (failed, first_line(repo.git_in(r, &["status", "-sb"])))
-                })
+            .zip(fan)
+            .map(|(r, job)| match job {
+                Some(j) => j.join().unwrap_or_default(),
+                None => (false, first_line(repo.git_in(r, &["status", "-sb"]))),
             })
             .collect();
         let hooks = repos
             .iter()
             .find(|r| r.ends_with("/projects"))
-            .map(|r| s.spawn(move || repo.git_in(r, &["config", "core.hooksPath"])));
-        (
-            rows.into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect::<Vec<_>>(),
-            hooks.map(|h| h.join().unwrap_or_default()),
-        )
-    });
-    for (r, (failed, st)) in repos.iter().zip(&rows) {
-        let name = r.rsplit('/').next().unwrap_or(r);
-        let _ = writeln!(out, "{name:<8} {st}");
-        if *failed {
-            let _ = writeln!(out, "fetch failed: {name}");
-        }
-    }
-    if let Some(hp) = hooks {
-        let hp = hp.unwrap_or_else(|| "UNSET".into());
-        let _ = writeln!(
-            out,
-            "hooksPath={hp}{}",
-            if hp == "hooks" {
-                ""
-            } else {
-                "  <<< expected: hooks"
+            .map(|r| repo.git_in(r, &["config", "core.hooksPath"]));
+        for (r, (failed, st)) in repos.iter().zip(&rows) {
+            let name = r.rsplit('/').next().unwrap_or(r);
+            let _ = writeln!(out, "{name:<8} {st}");
+            if *failed {
+                let _ = writeln!(out, "fetch failed: {name}");
             }
-        );
+        }
+        if let Some(hp) = hooks {
+            let hp = hp.unwrap_or_else(|| "UNSET".into());
+            let _ = writeln!(
+                out,
+                "hooksPath={hp}{}",
+                if hp == "hooks" {
+                    ""
+                } else {
+                    "  <<< expected: hooks"
+                }
+            );
+        }
     }
     for (h, job) in o.hosts.iter().zip(ssh) {
         let _ = writeln!(out, "\n## {}", h.to_uppercase());
@@ -435,6 +488,29 @@ mod tests {
     fn default_ref_names_its_remote() {
         assert_eq!(split_default("upstream/main"), ("upstream", "main"));
         assert_eq!(split_default("origin/feat/x"), ("origin", "feat/x"));
+    }
+
+    #[test]
+    fn remote_script_parses_as_shell() {
+        // Syntax check only (`sh -n`); the script is never run against a host.
+        let repos = [
+            "/home/u/projects".to_string(),
+            "/home/u/it's a dir; $(rm -rf x)".to_string(),
+            "/opt/`x`".to_string(),
+        ];
+        for home in ["/home/u", ""] {
+            let s = remote_script(&repos, home);
+            let o = std::process::Command::new("sh")
+                .args(["-n", "-c", &s])
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{}\n{s}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        assert_eq!(remote_script(&[], "/h"), "");
     }
 
     const STAT: &str = " NEXT.md | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)";

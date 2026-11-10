@@ -129,10 +129,108 @@ pub fn render(text: &str) -> (String, Report) {
     };
     let mut out = String::new();
     for l in body.lines() {
+        if index.is_empty() {
+            // No index names the ids: hiding them would lose the only handle on the issue.
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        }
         out.push_str(&line(l, &index, &mut r));
         out.push('\n');
     }
     (out, r)
+}
+
+/// `text` cut to at most `max_lines` lines and `max_bytes` bytes (at a character boundary), with a
+/// final marker line naming `path` when anything was cut. Text within both caps is returned
+/// trimmed of trailing whitespace and otherwise unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use session::render::cap;
+/// assert_eq!(cap("a\nb\n", 5, 100, "f"), "a\nb");
+/// let c = cap("a\nb\nc\n", 2, 100, "f");
+/// assert_eq!(c, "a\nb\n(+1 more lines cut; full text: f)");
+/// assert!(cap(&"x".repeat(50), 9, 10, "f").starts_with("xxxxxxxxxx\n(+"));
+/// ```
+pub fn cap(text: &str, max_lines: usize, max_bytes: usize, path: &str) -> String {
+    let text = text.trim_end();
+    let mut end = 0;
+    for (kept, l) in text.split_inclusive('\n').enumerate() {
+        if kept == max_lines || end + l.len() > max_bytes {
+            break;
+        }
+        end += l.len();
+    }
+    if end == 0 && !text.is_empty() {
+        // A first line longer than the byte cap: cut inside it.
+        end = max_bytes.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    if end >= text.len() {
+        return text.to_string();
+    }
+    let cut = text[end..].lines().count().max(1);
+    format!(
+        "{}\n(+{cut} more lines cut; full text: {path})",
+        text[..end].trim_end()
+    )
+}
+
+/// A digest of `ent list` output: group headers kept, at most `max_rows` rows, each cut to
+/// `max_chars` characters, and a leading 32-hex issue id shortened to its first 8 characters.
+/// A final marker counts the rows left out and says how to see them in full. Unrecognised
+/// lines are treated as rows, so the cap holds for any output.
+///
+/// # Examples
+///
+/// ```
+/// use session::render::ent_digest;
+/// let id = "9a1428c4f731dc2f2d992cdc4722f7f1";
+/// let t = format!("InProgress:\n{id}  \u{1F5E8} 1   Fix the parser\nOpen:\n{id} x\n{id} y\n");
+/// let d = ent_digest(&t, 2, 80);
+/// assert_eq!(d, "InProgress:\n9a1428c4 \u{1F5E8} 1 Fix the parser\nOpen:\n9a1428c4 x\n(+1 more rows; `ent list` for all, full 32-hex ids)");
+/// assert!(ent_digest(&format!("{id} {}", "t".repeat(300)), 5, 40).ends_with('\u{2026}'));
+/// ```
+pub fn ent_digest(text: &str, max_rows: usize, max_chars: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let (mut rows, mut left) = (0, 0);
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let t = l.trim();
+        if t.ends_with(':') && !t.contains(char::is_whitespace) {
+            if left == 0 {
+                out.push(t.to_string());
+            }
+            continue;
+        }
+        if rows == max_rows {
+            left += 1;
+            continue;
+        }
+        rows += 1;
+        let mut words = t.split_whitespace();
+        let first = words.next().unwrap_or("");
+        let is_id = first.len() == 32 && first.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut row = if is_id {
+            let rest: Vec<&str> = words.collect();
+            format!("{} {}", &first[..8], rest.join(" "))
+        } else {
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        if row.chars().count() > max_chars {
+            row = row.chars().take(max_chars - 1).collect::<String>() + "\u{2026}";
+        }
+        out.push(row);
+    }
+    if left > 0 {
+        out.push(format!(
+            "(+{left} more rows; `ent list` for all, full 32-hex ids)"
+        ));
+    }
+    out.join("\n")
 }
 
 /// The marker line for a [`Report`], or `None` when nothing changed.
@@ -177,15 +275,24 @@ mod tests {
     }
 
     #[test]
-    fn unindexed_ids_are_removed_cleanly() {
+    fn unindexed_ids_are_removed_cleanly_when_an_index_exists() {
         let (o, r) = render(
-            "Port the module (`ce4840b7a1278bf959c2ecbd49fa290c`), then more.\nChain: `1bc0edc9`, `322c096f`, done.\nFocus (`2aa091b0`, `b3263f86`); next.\n",
+            "Port the module (`ce4840b7a1278bf959c2ecbd49fa290c`), then more.\nChain: `1bc0edc9`, `322c096f`, done.\nFocus (`2aa091b0`, `b3263f86`); next.\n\n## Index\n| registry | cd1cd3ed2e20dcfd4aa068b31bad8278 |\n",
         );
         assert_eq!(
             o,
-            "Port the module, then more.\nChain: done.\nFocus; next.\n"
+            "Port the module, then more.\nChain: done.\nFocus; next.\n\n"
         );
         assert_eq!(r.hidden, 5);
+    }
+
+    #[test]
+    fn ids_stay_visible_without_an_index() {
+        let t = "1. Fix it (`ce4840b7a1278bf959c2ecbd49fa290c`).\nChain: `1bc0edc9`, `322c096f`.\n";
+        let (o, r) = render(t);
+        assert_eq!(o, t);
+        assert_eq!(r, Report::default());
+        assert!(marker(&r, "p").is_none());
     }
 
     #[test]
@@ -203,7 +310,8 @@ mod tests {
 
     #[test]
     fn unindexed_mixed_id_is_hidden_and_indexed_digits_are_keyed() {
-        let (o, r) = render("Sha `a1b2c3d4` here.\n");
+        let (o, r) =
+            render("Sha `a1b2c3d4` here.\n## Index\n| k | cd1cd3ed2e20dcfd4aa068b31bad8278 |\n");
         assert_eq!((o.as_str(), r.hidden), ("Sha here.\n", 1));
         let t = "Fix `20261109` now.\n\n## Index\n\n| key | id |\n|---|---|\n| #1 | 20261109 |\n";
         let (o, r) = render(t);

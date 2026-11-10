@@ -7,9 +7,13 @@
 /// One entry of `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wt {
+    /// Absolute path of the work tree.
     pub path: String,
+    /// Checked-out branch, `None` when detached.
     pub branch: Option<String>,
+    /// Git reports the work tree as prunable (its directory is gone).
     pub prunable: bool,
+    /// A bare repository entry, which has no work tree.
     pub bare: bool,
 }
 
@@ -48,13 +52,17 @@ pub fn is_agent(path: &str) -> bool {
 /// What was learned about one named worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
+    /// Absolute path of the work tree.
     pub path: String,
+    /// Branch name, or `(detached)`.
     pub branch: String,
+    /// This is the work tree the command ran in.
     pub current: bool,
     /// Commits ahead of / behind the default branch, when known.
     pub ahead_behind: Option<(u32, u32)>,
     /// Uncommitted entries, when known.
     pub dirty: Option<usize>,
+    /// Age of the last commit, e.g. `3 days ago`.
     pub age: String,
     /// `Session:` of this worktree's own handoff.
     pub last_save: Option<u32>,
@@ -63,7 +71,9 @@ pub struct Row {
 /// Agent worktrees, summarised.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Agents {
+    /// How many agent worktrees exist.
     pub total: usize,
+    /// How many of them have a branch already merged into the default branch.
     pub merged: usize,
 }
 

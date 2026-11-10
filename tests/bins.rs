@@ -1,6 +1,6 @@
 //! Black-box tests of `session-start` and `session-save`: child processes with `current_dir`,
-//! exit code and key output text. These pin CURRENT behaviour ahead of the `Repo { root }`
-//! refactor; lines marked `BUG` pin a known defect and flip when it is fixed.
+//! exit code and key output text. They pin behaviour across the `Repo { root }` refactor;
+//! lines marked `BUG` pin a known defect and flip when it is fixed.
 
 mod common;
 use common::*;
@@ -187,12 +187,38 @@ fn gather_stops_outside_session_repo() {
 }
 
 #[test]
-fn gather_accepts_unknown_flag_silently() {
-    // BUG: an unknown `gather` flag should be a usage error; flip this then.
+fn gather_unknown_flag_is_usage_exit_2() {
     let t = scratch_session_repo();
     let r = run(SESSION_SAVE, t.path(), &["gather", "--anything"]);
-    assert_eq!(r.code, 0, "{}", r.err);
-    assert!(r.out.starts_with("## NUMBER"), "{}", r.out);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("usage: session-save [gather"), "{}", r.err);
+    assert!(r.out.is_empty(), "{}", r.out);
+}
+
+#[test]
+fn help_and_version_print_to_stdout_exit_0() {
+    let t = scratch_session_repo();
+    for (bin, name) in [
+        (SESSION_START, "session-start"),
+        (SESSION_SAVE, "session-save"),
+    ] {
+        for flag in ["--help", "-h"] {
+            let r = run(bin, t.path(), &[flag]);
+            assert_eq!(r.code, 0, "{name} {flag}: {}", r.err);
+            assert!(r.out.starts_with(&format!("usage: {name}")), "{}", r.out);
+            assert!(r.err.is_empty(), "{}", r.err);
+        }
+        let r = run(bin, t.path(), &["--version"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.out, format!("session {}\n", env!("CARGO_PKG_VERSION")));
+    }
+    let r = run(SESSION_SAVE, t.path(), &["gather", "--help"]);
+    assert_eq!(
+        (r.code, r.out.starts_with("usage:")),
+        (0, true),
+        "{}",
+        r.err
+    );
 }
 
 #[test]
@@ -444,9 +470,8 @@ fn finish_refuses_when_another_session_log_exists() {
 }
 
 #[test]
-fn finish_normalises_log_without_trailing_newline() {
-    // BUG: the log is rewritten via lines().join("\n") + "\n", so CRLF becomes LF and a
-    // log lacking a final newline gains one. Preserving the bytes is undecided.
+fn finish_preserves_crlf_log_without_trailing_newline() {
+    // Untouched lines keep their bytes; the new row follows the log's CRLF style.
     let t = scratch_session_repo();
     let d = t.path();
     let lp = d.join("notes/sessions/session-log.md");
@@ -456,19 +481,43 @@ fn finish_normalises_log_without_trailing_newline() {
     let r = run(SESSION_SAVE, d, &["finish", "4", "t", "2026-11-09"]);
     assert_eq!(r.code, 0, "{}", r.err);
     let log = std::fs::read_to_string(&lp).unwrap();
-    assert!(!log.contains('\r'), "{log:?}");
     assert!(
-        log.ends_with(
-            "| 4 | t | 2026-11-09 | [session-04-t-2026-11-09.md](session-04-t-2026-11-09.md) |\n"
-        ),
+        log.starts_with("# Session Log\r\n**Last context save:** Session 4 — 2026-11-09\r\n\r\n"),
+        "{log:?}"
+    );
+    assert!(
+        log.contains("| File |\r\n| 4 | t | 2026-11-09 |") && log.ends_with(".md) |\r\n"),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.matches('\n').count(),
+        log.matches("\r\n").count(),
         "{log:?}"
     );
 }
 
 #[test]
+fn finish_rerun_on_crlf_log_is_already_saved() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    std::fs::write(
+        d.join("notes/sessions/session-log.md"),
+        "# Session Log\r\n\r\n| # | Session | Date | File |",
+    )
+    .unwrap();
+    commit_all(d, "crlf log");
+    write_session(d, 4, "t", "2026-11-09");
+    let a = ["finish", "4", "t", "2026-11-09"];
+    assert_eq!(run(SESSION_SAVE, d, &a).code, 0);
+    let r = run(SESSION_SAVE, d, &a);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(r.err.contains("already saved"), "{}", r.err);
+}
+
+#[test]
 fn finish_failed_commit_unstages_user_staged_backlog() {
-    // BUG: the undo path runs `git reset` on every named path, which also unstages a
-    // backlog.md the user had staged on purpose. Here the pre-commit hook forces the undo.
+    // The undo path unstages only what this run staged, so a backlog.md the user
+    // had staged on purpose stays staged. Here the pre-commit hook forces the undo.
     use std::os::unix::fs::PermissionsExt;
     let t = scratch_session_repo();
     let d = t.path();
@@ -493,9 +542,236 @@ fn finish_failed_commit_unstages_user_staged_backlog() {
         .current_dir(d)
         .output()
         .unwrap();
-    assert!(
-        staged.stdout.is_empty(),
-        "backlog.md unstaged: {:?}",
-        staged.stdout
+    assert_eq!(
+        String::from_utf8_lossy(&staged.stdout).trim(),
+        "notes/sessions/backlog.md",
+        "only the user's staged file remains"
     );
+}
+
+// ---------- review findings: handoff reading, caps, workspace gate, env ----------
+
+fn start_out(t: &tempfile::TempDir) -> Run {
+    let r = run(SESSION_START, t.path(), &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    r
+}
+
+#[test]
+fn start_reads_a_non_utf8_handoff_instead_of_calling_it_missing() {
+    let t = scratch_session_repo();
+    let mut b = b"# Next Session Handoff\nSession: 7\n\nCaf\xe9 body\n".to_vec();
+    b.push(b'\n');
+    std::fs::write(t.path().join("notes/sessions/NEXT-SESSION.md"), b).unwrap();
+    commit_all(t.path(), "latin1");
+    let r = start_out(&t);
+    assert!(r.out.starts_with("This is Session 8."), "{}", r.out);
+    assert!(
+        r.out.contains("Caf") && !r.out.contains("(missing"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn start_numbers_from_a_handoff_with_blank_line_2() {
+    let t = scratch_session_repo();
+    std::fs::write(
+        t.path().join("notes/sessions/NEXT-SESSION.md"),
+        "# Next Session Handoff\n\nSession: 11\n\nBody.\n",
+    )
+    .unwrap();
+    commit_all(t.path(), "blank 2");
+    assert!(start_out(&t).out.starts_with("This is Session 12."));
+}
+
+#[test]
+fn start_ignores_a_date_first_log_name() {
+    let t = scratch_session_repo();
+    std::fs::write(
+        t.path().join("notes/sessions/session-2026-11-09-notes.md"),
+        "x\n",
+    )
+    .unwrap();
+    commit_all(t.path(), "date-first");
+    assert!(start_out(&t).out.starts_with("This is Session 4."));
+}
+
+#[test]
+fn start_caps_a_long_handoff_and_names_the_file() {
+    let t = scratch_session_repo();
+    let mut h = handoff(3);
+    for i in 0..400 {
+        h.push_str(&format!("line {i}\n"));
+    }
+    std::fs::write(t.path().join("notes/sessions/NEXT-SESSION.md"), &h).unwrap();
+    commit_all(t.path(), "long");
+    let r = start_out(&t);
+    assert!(
+        r.out.contains("line 90") && !r.out.contains("line 150"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .contains("more lines cut; full text: notes/sessions/NEXT-SESSION.md"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.lines().count() < 130, "{}", r.out.lines().count());
+}
+
+#[test]
+fn start_shows_workspace_only_under_home_cc_or_when_asked() {
+    let t = scratch_session_repo();
+    let outside = |env: Option<&str>| {
+        let mut c = cmd(SESSION_START, t.path(), &[]);
+        match env {
+            Some(v) => c.env("SESSION_SYNC_REPOS", v),
+            None => c.env_remove("SESSION_SYNC_REPOS"),
+        };
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    assert!(!outside(None).contains("## WORKSPACE"), "outside ~/projects");
+    assert!(outside(Some("")).contains("## WORKSPACE"), "explicit list");
+
+    let home = tempfile::tempdir().unwrap();
+    let proj = home.path().join("projects/proj");
+    init_repo(&proj);
+    std::fs::create_dir_all(proj.join("notes/sessions")).unwrap();
+    std::fs::write(proj.join("notes/sessions/NEXT-SESSION.md"), handoff(3)).unwrap();
+    commit_all(&proj, "init");
+    let mut c = cmd(SESSION_START, &proj, &[]);
+    c.env("HOME", home.path()).env_remove("SESSION_SYNC_REPOS");
+    let out = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
+    assert!(out.contains("## WORKSPACE"), "{out}");
+}
+
+#[test]
+fn inherited_git_dir_does_not_redirect_the_tools() {
+    let t = scratch_session_repo();
+    let other = plain_repo();
+    let r = cmd(SESSION_START, t.path(), &[])
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .env("GIT_INDEX_FILE", other.path().join(".git/index"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&r.stdout);
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(out.starts_with("This is Session 4."), "{out}");
+}
+
+// ---------- addenda, ids without an index, commit body ----------
+
+fn last_msg(d: &std::path::Path) -> String {
+    let o = std::process::Command::new("git")
+        .args(["log", "-1", "--format=%B"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn addendum_branch_reports_the_existing_number() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    sh(d, &["checkout", "-q", "-b", "feat/session-3-addendum"]);
+    let r = run(SESSION_START, d, &[]);
+    assert!(r.out.starts_with("Addendum to session 3."), "{}", r.out);
+    let g = run(SESSION_SAVE, d, &["gather"]);
+    assert!(
+        g.out.contains("## NUMBER\nAddendum to session 3"),
+        "{}",
+        g.out
+    );
+    sh(d, &["checkout", "-q", "-b", "feat/session-3-addendum-2"]);
+    assert!(
+        run(SESSION_START, d, &[])
+            .out
+            .starts_with("Addendum to session 3.")
+    );
+    // A number other than the handoff's is not an addendum.
+    sh(d, &["checkout", "-q", "-b", "feat/session-7-addendum"]);
+    assert!(
+        run(SESSION_START, d, &[])
+            .out
+            .starts_with("This is Session 4.")
+    );
+}
+
+#[test]
+fn finish_on_an_addendum_branch_updates_in_place() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    let s = d.join("notes/sessions");
+    write_session(d, 3, "t", "2026-11-09");
+    commit_all(d, "session 3: t");
+    sh(d, &["checkout", "-q", "-b", "feat/session-3-addendum"]);
+    std::fs::write(s.join("session-03-t-2026-11-09.md"), "# S\nmore\n").unwrap();
+    let r = run(SESSION_SAVE, d, &["finish", "3", "t", "2026-11-09"]);
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(
+        last_msg(d).starts_with("session 3 addendum: t\n"),
+        "{}",
+        last_msg(d)
+    );
+    let log = std::fs::read_to_string(s.join("session-log.md")).unwrap();
+    assert_eq!(log.matches("| 3 |").count(), 1, "{log}");
+}
+
+#[test]
+fn finish_body_is_appended_to_the_commit_message() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    write_session(d, 4, "t", "2026-11-09");
+    let r = run(
+        SESSION_SAVE,
+        d,
+        &[
+            "finish",
+            "4",
+            "t",
+            "2026-11-09",
+            "--body",
+            "- one",
+            "-m",
+            "- two",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert_eq!(last_msg(d).trim_end(), "session 4: t\n\n- one\n- two");
+    let r = run(SESSION_SAVE, d, &["finish", "4", "t", "--body"]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(run(SESSION_SAVE, d, &["--help"]).out.contains("--body"));
+}
+
+#[test]
+fn finish_without_body_has_no_body() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    write_session(d, 4, "t", "2026-11-09");
+    run(SESSION_SAVE, d, &["finish", "4", "t", "2026-11-09"]);
+    assert_eq!(last_msg(d).trim_end(), "session 4: t");
+}
+
+#[test]
+fn start_keeps_ids_visible_without_an_index() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    let id = "9a1428c4f731dc2f2d992cdc4722f7f1";
+    std::fs::write(
+        d.join("notes/sessions/NEXT-SESSION.md"),
+        format!("# H\nSession: 3\n\n## Next\n1. Fix it (`{id}`).\n"),
+    )
+    .unwrap();
+    let r = run(SESSION_START, d, &[]);
+    assert!(r.out.contains(id), "{}", r.out);
+    assert!(!r.out.contains("hidden"), "{}", r.out);
 }

@@ -3,9 +3,9 @@
 Start and save coding-agent sessions from git-tracked notes, in one call each. No dependencies.
 
 ```sh
-session-start [--git] [--host NAME]...   # prefix + starting context
+session-start [--git] [--host NAME]...   # prefix + starting context (also --help, --version)
 session-save gather [--prune]                       # handoff inputs, writes nothing
-session-save finish NN SLUG [DATE]                  # verify, update session-log, commit
+session-save finish NN SLUG [DATE] [--body TEXT]... # verify, update session-log, commit (-m = --body)
 ```
 
 In Claude Code, type `!session-start` in a cleared session: the output lands in the conversation
