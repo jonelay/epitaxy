@@ -1,29 +1,24 @@
 //! `session-save`: `gather` prints what a handoff needs; `finish` verifies and commits it.
 
-use crate::{NEXT, SD, enter_root, git, number, run};
+use crate::{Fail, NEXT, SD, enter_root, git, git_res, number, run};
 use std::fmt::Write;
 
 /// Print the handoff inputs: number, current handoff, commits since the last save, issues.
 /// Never writes. `prune` adds the prune dry run.
-pub fn gather(prune: bool) -> Result<String, (i32, String)> {
-    enter_root().map_err(|e| (2, e))?;
-    git(&["fetch", "-q"]);
+pub fn gather(prune: bool) -> Result<String, Fail> {
+    enter_root().map_err(Fail::Failed)?;
+    let fetched = git_res(&["fetch", "-q"]);
     let has = |f: &str| std::path::Path::new(&format!("{SD}/{f}")).exists();
-    let any_log = crate::latest_log().is_some();
-    if !has("NEXT-SESSION.md") && !has("session-log.md") && !any_log {
-        return Err((
-            2,
-            format!(
-                "STOP: no {SD}/NEXT-SESSION.md, session-log.md or session-NN files — probably the wrong cwd. Confirm with the user."
-            ),
-        ));
-    }
+    crate::check_session_files().map_err(Fail::Failed)?;
     let mut o = String::new();
     let _ = writeln!(
         o,
         "## NUMBER\nN={}  (greatest of Session:, logs, session branches, plus one)",
-        number()
+        number().map_err(Fail::Failed)?
     );
+    if fetched.is_err() {
+        let _ = writeln!(o, "fetch failed (numbers may be stale)");
+    }
     for f in ["CLAUDE.md", "AGENTS.md"] {
         if std::fs::read_to_string(f).is_ok_and(|t| t.to_lowercase().contains("handoff override")) {
             let _ = writeln!(
@@ -52,17 +47,22 @@ pub fn gather(prune: bool) -> Result<String, (i32, String)> {
     let _ = writeln!(
         o,
         "## GIT\n{}",
-        git(&["log", "--oneline", "-15"]).unwrap_or_default()
+        crate::git_or_marker(&["log", "--oneline", "-15"])
     );
     if let Some(base) = git(&["log", "-1", "--format=%H", "--", NEXT]).filter(|b| !b.is_empty()) {
         let range = format!("{base}..HEAD");
         let _ = writeln!(o, "-- since last save ({}):", &base[..7.min(base.len())]);
-        let _ = writeln!(
-            o,
-            "{}",
-            git(&["log", "--oneline", &range]).unwrap_or_default()
-        );
-        let stat = git(&["diff", "--stat", &range]).unwrap_or_default();
+        let log = crate::git_or_marker(&["log", "--oneline", &range]);
+        let all: Vec<&str> = log.lines().collect();
+        let _ = writeln!(o, "{}", all[..all.len().min(25)].join("\n"));
+        if all.len() > 25 {
+            let _ = writeln!(
+                o,
+                "(+{} older commits; the last save is far back)",
+                all.len() - 25
+            );
+        }
+        let stat = crate::git_or_marker(&["diff", "--stat", &range]);
         let lines: Vec<&str> = stat.lines().collect();
         let from = lines.len().saturating_sub(25);
         let _ = writeln!(o, "{}", lines[from..].join("\n"));
@@ -70,8 +70,7 @@ pub fn gather(prune: bool) -> Result<String, (i32, String)> {
     let _ = writeln!(
         o,
         "-- status:\n{}",
-        git(&["status", "-sb"])
-            .unwrap_or_default()
+        crate::git_or_marker(&["status", "-sb"])
             .lines()
             .take(20)
             .collect::<Vec<_>>()
@@ -92,17 +91,36 @@ pub fn gather(prune: bool) -> Result<String, (i32, String)> {
         );
     }
     if prune {
-        let p = format!(
-            "{}/.local/bin/session-prune",
-            std::env::var("HOME").unwrap_or_default()
-        );
-        if std::path::Path::new(&p).exists() {
-            let t = run("timeout", &["90", &p])
-                .unwrap_or_else(|| "(prune dry run failed or timed out)".into());
+        let p = prune_script(std::env::var("HOME").ok().as_deref());
+        if let Err(why) = &p {
+            let _ = writeln!(o, "## PRUNE (unavailable: {why})");
+        }
+        if let Ok(p) = p {
+            // Exit 1 is a report, not a failure (prune § exit codes); keep stdout and stderr.
+            let r = std::process::Command::new("timeout")
+                .args(["90", &p])
+                .stdin(std::process::Stdio::null())
+                .output();
+            let (code, t) = match r {
+                Ok(x) => (
+                    x.status.code().unwrap_or(-1),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&x.stdout),
+                        String::from_utf8_lossy(&x.stderr)
+                    ),
+                ),
+                Err(e) => (-1, e.to_string()),
+            };
             let l: Vec<&str> = t.lines().collect();
+            let note = match code {
+                0 | 1 => String::new(),
+                124 => " — timed out at 90 s".into(),
+                c => format!(" — exit {c}: breakage, say so"),
+            };
             let _ = writeln!(
                 o,
-                "## PRUNE (dry run)\n{}",
+                "## PRUNE (dry run, exit {code}{note})\n{}",
                 l[l.len().saturating_sub(12)..].join("\n")
             );
         }
@@ -110,24 +128,41 @@ pub fn gather(prune: bool) -> Result<String, (i32, String)> {
     Ok(o)
 }
 
+/// The prune script under `home`, or why it is unavailable.
+fn prune_script(home: Option<&str>) -> Result<String, String> {
+    let h = home.ok_or("$HOME is unset")?;
+    let p = format!("{h}/.local/bin/session-prune");
+    if std::path::Path::new(&p).exists() {
+        Ok(p)
+    } else {
+        Err(format!("{p} not found"))
+    }
+}
+
 /// Verify the written session files, update `session-log.md`, and commit them.
 /// Returns the paths report, or an error with the exit code to use.
-pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, (i32, String)> {
-    enter_root().map_err(|e| (2, e))?;
+pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, Fail> {
+    if !crate::valid_slug(slug) {
+        return Err(Fail::Refused(format!("bad slug '{slug}': use [a-z0-9-]+")));
+    }
+    if let Some(d) = date.filter(|d| !crate::valid_date(d)) {
+        return Err(Fail::Refused(format!("bad date '{d}': use YYYY-MM-DD")));
+    }
+    enter_root().map_err(Fail::Failed)?;
     let date = match date {
         Some(d) => d.to_string(),
-        None => run("date", &["+%F"]).ok_or((2, "cannot read the date".to_string()))?,
+        None => run("date", &["+%F"]).ok_or_else(|| Fail::Failed("cannot read the date".into()))?,
     };
     let file = format!("session-{nn:02}-{slug}-{date}.md");
-    let fail = |m: String| Err((1, m));
+    let fail = |m: String| Err(Fail::Refused(m));
     if !std::path::Path::new(&format!("{SD}/{file}")).exists() {
         return fail(format!("missing {SD}/{file}"));
     }
-    let next = std::fs::read_to_string(NEXT).map_err(|e| (1, format!("{NEXT}: {e}")))?;
+    let next = std::fs::read_to_string(NEXT).map_err(|e| Fail::Refused(format!("{NEXT}: {e}")))?;
     if next.lines().nth(1) != Some(&format!("Session: {nn}")) {
         return fail(format!("{NEXT} line 2 must be 'Session: {nn}'"));
     }
-    let cur = number();
+    let cur = number().map_err(Fail::Failed)?;
     if cur > nn + 1 {
         return fail(format!(
             "number moved: another session passed {nn} (next free {})",
@@ -142,12 +177,15 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, (i32, S
     let mut files = vec![format!("{SD}/{file}"), NEXT.to_string()];
     for f in ["backlog.md", "design-decisions.md"] {
         let p = format!("{SD}/{f}");
-        if git(&["status", "--porcelain", "--", &p]).is_some_and(|s| !s.is_empty()) {
+        let st = git_res(&["status", "--porcelain", "--", &p]).map_err(Fail::Failed)?;
+        if !st.is_empty() {
             files.push(p);
         }
     }
     let logp = format!("{SD}/session-log.md");
-    if let Ok(t) = std::fs::read_to_string(&logp) {
+    let orig_log = std::fs::read_to_string(&logp).ok();
+    let mut new_log = None;
+    if let Some(t) = &orig_log {
         let mut lines: Vec<String> = t.lines().map(String::from).collect();
         let save = format!("**Last context save:** Session {nn} — {date}");
         match lines
@@ -160,14 +198,50 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, (i32, S
         if !lines.iter().any(|l| l.starts_with(&format!("| {nn} |"))) {
             lines.push(format!("| {nn} | {slug} | {date} | [{file}]({file}) |"));
         }
-        std::fs::write(&logp, lines.join("\n") + "\n").map_err(|e| (2, e.to_string()))?;
-        files.push(logp);
+        new_log = Some(lines.join("\n") + "\n");
+        files.push(logp.clone());
     }
-    let mut add = vec!["add", "--"];
-    add.extend(files.iter().map(String::as_str));
-    git(&add).ok_or((2, "git add failed".to_string()))?;
-    git(&["commit", "-q", "-m", &format!("session {nn}: {slug}")])
-        .ok_or((2, "git commit failed (hook or nothing staged)".to_string()))?;
+    let mut pathspec = vec!["--"];
+    pathspec.extend(files.iter().map(String::as_str));
+    // Rerun after a save: every named file is tracked and clean, and the log needs no change.
+    let mut status = vec!["status", "--porcelain"];
+    status.extend_from_slice(&pathspec);
+    let dirty = git_res(&status).map_err(Fail::Failed)?;
+    if dirty.is_empty() && new_log.as_ref() == orig_log.as_ref() {
+        return Err(Fail::Refused(format!(
+            "already saved: session {nn} files are committed and unchanged"
+        )));
+    }
+    let staged = git_res(&["diff", "--cached", "--name-only", "-z"]).map_err(Fail::Failed)?;
+    let stray: Vec<&str> = staged
+        .split('\0')
+        .filter(|p| !p.is_empty() && !files.iter().any(|f| f == p))
+        .collect();
+    if !stray.is_empty() {
+        return Err(Fail::Refused(format!(
+            "other paths are already staged; commit or unstage them first: {}",
+            stray.join(", ")
+        )));
+    }
+    if let Some(t) = &new_log {
+        std::fs::write(&logp, t).map_err(|e| Fail::Failed(e.to_string()))?;
+    }
+    let undo = |e: String| {
+        if let Some(t) = &orig_log {
+            let _ = std::fs::write(&logp, t);
+        }
+        let mut reset = vec!["reset", "-q"];
+        reset.extend_from_slice(&pathspec);
+        let _ = git_res(&reset);
+        Fail::Failed(format!("{e}\n(session-log.md restored, files unstaged)"))
+    };
+    let mut add = vec!["add"];
+    add.extend_from_slice(&pathspec);
+    git_res(&add).map_err(undo)?;
+    let msg = format!("session {nn}: {slug}");
+    let mut commit = vec!["commit", "-q", "-m", &msg];
+    commit.extend_from_slice(&pathspec);
+    git_res(&commit).map_err(undo)?;
     let _ = writeln!(
         o,
         "{}\npaths:",
@@ -177,4 +251,32 @@ pub fn finish(nn: u32, slug: &str, date: Option<&str>) -> Result<String, (i32, S
         let _ = writeln!(o, "  {f}");
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finish, prune_script};
+
+    #[test]
+    fn prune_unavailable_has_a_reason() {
+        assert!(prune_script(None).unwrap_err().contains("HOME"));
+        assert!(
+            prune_script(Some("/nonexistent-home"))
+                .unwrap_err()
+                .contains("not found")
+        );
+    }
+
+    #[test]
+    fn finish_refuses_bad_slug_and_date() {
+        let e = finish(1, "../x", None).unwrap_err();
+        assert_eq!(e.code(), 1);
+        assert!(e.to_string().contains("bad slug"), "{e}");
+        let e = finish(1, "a|b", Some("2026-01-01")).unwrap_err();
+        assert_eq!(e.code(), 1);
+        assert!(e.to_string().contains("bad slug"), "{e}");
+        let e = finish(1, "ok", Some("2026/01/01")).unwrap_err();
+        assert_eq!(e.code(), 1);
+        assert!(e.to_string().contains("bad date"), "{e}");
+    }
 }

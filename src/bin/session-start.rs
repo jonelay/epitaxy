@@ -10,13 +10,19 @@ fn main() {
         match a.as_str() {
             "--git" => o.git = true,
             "--host" => match args.next() {
-                Some(h) => o.hosts.push(h),
-                None => return usage(),
+                Some(h) if session::start::valid_host(&h) => o.hosts.push(h),
+                _ => return usage(),
             },
             _ => return usage(),
         }
     }
-    std::process::exit(run(&o));
+    match run(&o) {
+        Ok(s) => print!("{s}"),
+        Err(e) => {
+            eprintln!("session-start: {e}");
+            std::process::exit(e.code());
+        }
+    }
 }
 
 fn usage() {

@@ -17,3 +17,6 @@ path = "src/bin/session-start.rs"
 [[bin]]
 name = "session-save"
 path = "src/bin/session-save.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"
