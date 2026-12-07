@@ -12,6 +12,13 @@ is written for an agent to read and may change in any release; the library crate
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-07
+
+### Added
+
+- Two agent skills, `skills/session-start` and `skills/session-save`, that run `epitaxy start`
+  and `epitaxy save`. README, "Skills".
+
 ## [0.1.0] — 2026-12-06
 
 First public release.
@@ -41,5 +48,6 @@ First public release.
 - `epitaxy save gather --prune` with `SESSION_PRUNE_CMD`. [docs/environment.md](docs/environment.md).
 - README: a `SessionStart` hook entry for Claude Code, and the handoff from other agents.
 
-[Unreleased]: https://github.com/jonelay/epitaxy/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jonelay/epitaxy/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/jonelay/epitaxy/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jonelay/epitaxy/releases/tag/v0.1.0

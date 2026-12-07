@@ -1,6 +1,6 @@
 [package]
 name = "epitaxy"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Start and save coding-agent sessions from git-tracked notes, in one call each."

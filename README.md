@@ -197,8 +197,17 @@ Every time limit is enforced by `epitaxy` ([limits](docs/limits.md#time-limits))
 did not write (remote rows, `latt` findings, handoff, `backlog.md`, `ent` lines) is printed so it
 cannot read as a `>>>` flag ([details](docs/limits.md#untrusted-text)).
 
-A skill or hook can run `epitaxy start` and `epitaxy save`; none is part of this repository, and
-`epitaxy` works without one.
+## Skills
+
+Two Claude Code skills drive the commands:
+
+- [`skills/session-start/`](skills/session-start/SKILL.md) runs `epitaxy start`, acts on its
+  flags and gives a short briefing.
+- [`skills/session-save/`](skills/session-save/SKILL.md) runs `epitaxy save gather`, has the
+  agent write the session log and handoff, then runs `epitaxy save finish`.
+
+Copy either directory into your agent's skills directory (for Claude Code, `~/.claude/skills/`).
+`epitaxy` works without them.
 
 ## The name
 

@@ -1023,7 +1023,7 @@ fn top_level_help_and_version_do_not_need_a_repository() {
     let v = run(TOP, t.path(), &["--version"]);
     assert_eq!(
         (v.code, v.out.as_str()),
-        (0, "epitaxy 0.1.0\n"),
+        (0, concat!("epitaxy ", env!("CARGO_PKG_VERSION"), "\n")),
         "{}",
         v.err
     );
