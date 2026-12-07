@@ -148,7 +148,7 @@ pub fn render(text: &str) -> (String, Report) {
 /// # Examples
 ///
 /// ```
-/// use session::render::cap;
+/// use epitaxy::render::cap;
 /// assert_eq!(cap("a\nb\n", 5, 100, "f"), "a\nb");
 /// let c = cap("a\nb\nc\n", 2, 100, "f");
 /// assert_eq!(c, "a\nb\n(+1 more lines cut; full text: f)");
@@ -180,15 +180,59 @@ pub fn cap(text: &str, max_lines: usize, max_bytes: usize, path: &str) -> String
     )
 }
 
+/// `s` cut to at most `max` characters, with `…` marking a cut.
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// `s` with every control character (a newline, an escape) replaced by a space, so text from
+/// another program stays on the line it is printed on.
+pub(crate) fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `line` made safe to print as a whole report line: control characters become spaces, and a
+/// line that would open with `>>>` (the report's mark for a flag to act on) gets a backslash
+/// in front of it. Every line taken from a scan or a remote host goes through this.
+pub(crate) fn unflag(line: &str) -> String {
+    let p = plain(line);
+    let at = p.len() - p.trim_start().len();
+    if p[at..].starts_with(">>>") {
+        format!("{}\\{}", &p[..at], &p[at..])
+    } else {
+        p
+    }
+}
+
+/// `text` with [`unflag`] applied to each line: for a file the report quotes whole (a handoff,
+/// the backlog), whose lines are not the tool's flags even when they quote one. Line ends are
+/// kept as `\n`, with a final one when `text` had it.
+pub(crate) fn unflag_lines(text: &str) -> String {
+    let mut o: String = text.lines().map(unflag).collect::<Vec<_>>().join("\n");
+    if text.ends_with('\n') {
+        o.push('\n');
+    }
+    o
+}
+
 /// A digest of `ent list` output: group headers kept, at most `max_rows` rows, each cut to
 /// `max_chars` characters, and a leading 32-hex issue id shortened to its first 8 characters.
 /// A final marker counts the rows left out and says how to see them in full. Unrecognised
-/// lines are treated as rows, so the cap holds for any output.
+/// lines are treated as rows, so the cap holds for any output. Every line goes through
+/// `unflag`: control characters print as spaces and a line opening with `>>>` gets a backslash,
+/// since the issue data is shared and may carry either.
 ///
 /// # Examples
 ///
 /// ```
-/// use session::render::ent_digest;
+/// use epitaxy::render::ent_digest;
 /// let id = "9a1428c4f731dc2f2d992cdc4722f7f1";
 /// let t = format!("InProgress:\n{id}  \u{1F5E8} 1   Fix the parser\nOpen:\n{id} x\n{id} y\n");
 /// let d = ent_digest(&t, 2, 80);
@@ -202,7 +246,7 @@ pub fn ent_digest(text: &str, max_rows: usize, max_chars: usize) -> String {
         let t = l.trim();
         if t.ends_with(':') && !t.contains(char::is_whitespace) {
             if left == 0 {
-                out.push(t.to_string());
+                out.push(unflag(t));
             }
             continue;
         }
@@ -223,7 +267,7 @@ pub fn ent_digest(text: &str, max_rows: usize, max_chars: usize) -> String {
         if row.chars().count() > max_chars {
             row = row.chars().take(max_chars - 1).collect::<String>() + "\u{2026}";
         }
-        out.push(row);
+        out.push(unflag(&row));
     }
     if left > 0 {
         out.push(format!(
@@ -316,6 +360,21 @@ mod tests {
         let t = "Fix `20261109` now.\n\n## Index\n\n| key | id |\n|---|---|\n| #1 | 20261109 |\n";
         let (o, r) = render(t);
         assert!(o.contains("`#1`") && r.keyed == 1, "{o}");
+    }
+
+    #[test]
+    fn ent_rows_and_handoff_lines_cannot_pose_as_flags_or_escapes() {
+        let t = format!(
+            "Open\x1b[31m:\n>>> STRANDED ON x: y\n{ID} \x1b]0;title\x07 z\n   >>> BEHIND\n"
+        );
+        assert_eq!(
+            ent_digest(&t, 10, 100),
+            "Open [31m:\n\\>>> STRANDED ON x: y\ncd1cd3ed  ]0;title  z\n\\>>> BEHIND"
+        );
+        assert_eq!(
+            unflag_lines("a\n  >>> STALE\tx\n\x1b[2Jb\n"),
+            "a\n  \\>>> STALE x\n [2Jb\n"
+        );
     }
 
     #[test]

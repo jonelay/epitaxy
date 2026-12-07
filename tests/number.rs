@@ -2,7 +2,7 @@
 
 mod common;
 use common::{init_repo, isolate_git, sh};
-use session::Repo;
+use epitaxy::Repo;
 
 #[test]
 fn worktree_branch_counts() {
@@ -25,7 +25,7 @@ fn worktree_branch_counts() {
         ],
     );
     let repo = Repo::at(&d);
-    assert_eq!(session::number(&repo), Ok(51));
+    assert_eq!(epitaxy::number(&repo), Ok(51));
     sh(
         &d,
         &[
@@ -38,14 +38,14 @@ fn worktree_branch_counts() {
         ],
     );
     assert_eq!(
-        session::number(&repo),
+        epitaxy::number(&repo),
         Ok(u32::MAX),
         "saturates instead of overflowing"
     );
     let nogit = base.join("nogit");
     std::fs::create_dir_all(&nogit).unwrap();
     assert!(
-        session::number(&Repo::at(&nogit)).is_err(),
+        epitaxy::number(&Repo::at(&nogit)).is_err(),
         "git failure is an error, not zero"
     );
 }
@@ -66,8 +66,8 @@ fn two_repos_work_in_parallel_threads() {
     };
     let (a, b) = (mk("a", 10), mk("b", 20));
     std::thread::scope(|s| {
-        let ha = s.spawn(|| (0..20).map(|_| session::number(&a)).collect::<Vec<_>>());
-        let hb = s.spawn(|| (0..20).map(|_| session::number(&b)).collect::<Vec<_>>());
+        let ha = s.spawn(|| (0..20).map(|_| epitaxy::number(&a)).collect::<Vec<_>>());
+        let hb = s.spawn(|| (0..20).map(|_| epitaxy::number(&b)).collect::<Vec<_>>());
         assert!(ha.join().unwrap().iter().all(|r| *r == Ok(11)));
         assert!(hb.join().unwrap().iter().all(|r| *r == Ok(21)));
     });

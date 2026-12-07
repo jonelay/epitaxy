@@ -1,6 +1,5 @@
-//! Black-box tests of `session-start` and `session-save`: child processes with `current_dir`,
-//! exit code and key output text. They pin behaviour across the `Repo { root }` refactor;
-//! lines marked `BUG` pin a known defect and flip when it is fixed.
+//! Black-box tests of `epitaxy start` and `epitaxy save`: child processes with `current_dir`,
+//! exit code and key output text. They pin behaviour across the `Repo { root }` refactor.
 
 mod common;
 use common::*;
@@ -11,7 +10,7 @@ fn plain_repo() -> tempfile::TempDir {
     t
 }
 
-// ---------- session-start ----------
+// ---------- epitaxy start ----------
 
 #[test]
 fn start_stops_outside_session_repo() {
@@ -83,6 +82,24 @@ fn repo_with_origin() -> (tempfile::TempDir, tempfile::TempDir) {
 }
 
 #[test]
+fn a_branch_behind_its_upstream_raises_behind() {
+    let (t, _o) = repo_with_origin();
+    let d = t.path();
+    const FLAG: &str =
+        "\n>>> BEHIND: tell the user and `git pull --ff-only` before trusting the handoff\n";
+    let r = run(SESSION_START, d, &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains(">>> BEHIND"), "{}", r.out);
+    std::fs::write(d.join("x.txt"), "x").unwrap();
+    commit_all(d, "ahead");
+    sh(d, &["push", "-q", "origin", "main"]);
+    sh(d, &["reset", "-q", "--hard", "HEAD~1"]);
+    let r = run(SESSION_START, d, &[]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.out.contains(&format!("[behind 1]{FLAG}")), "{}", r.out);
+}
+
+#[test]
 fn start_fetches_before_numbering() {
     let (t, o) = repo_with_origin();
     // A second clone publishes session-9-x; `t` has not fetched it yet.
@@ -134,11 +151,37 @@ fn start_rejects_bad_flags() {
         let r = run(SESSION_START, t.path(), args);
         assert_eq!(r.code, 2, "{args:?}");
         assert!(
-            r.err.contains("usage: session-start"),
+            r.err.contains("usage: epitaxy start"),
             "{args:?}: {}",
             r.err
         );
         assert!(r.out.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn an_argument_that_is_not_utf8_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = scratch_session_repo();
+    let bad = std::ffi::OsStr::from_bytes(b"x\xff");
+    for (bin, pre) in [
+        (SESSION_START, &["--host"][..]),
+        (SESSION_START, &[][..]),
+        (
+            SESSION_SAVE,
+            &["finish", "4", "t", "2026-11-09", "--body"][..],
+        ),
+        (SESSION_SAVE, &[][..]),
+        (TOP, &[][..]),
+    ] {
+        let o = cmd(bin, t.path(), pre).arg(bad).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{pre:?}: {err}");
+        assert!(
+            err.contains("usage: epitaxy ") && !err.contains("panicked"),
+            "{err}"
+        );
+        assert!(o.stdout.is_empty(), "{pre:?}");
     }
 }
 
@@ -152,13 +195,13 @@ fn start_accepts_empty_sync_repos() {
     assert_eq!(r.status.code(), Some(0));
 }
 
-// ---------- session-save: gather ----------
+// ---------- epitaxy save: gather ----------
 
 #[test]
-fn gather_bare_and_explicit_agree_on_sections() {
+fn gather_prints_its_sections() {
     let t = scratch_session_repo();
-    for args in [&[][..], &["gather"][..]] {
-        let r = run(SESSION_SAVE, t.path(), args);
+    {
+        let r = run(SESSION_SAVE, t.path(), &["gather"]);
         assert_eq!(r.code, 0, "{}", r.err);
         assert!(r.out.starts_with("## NUMBER\nN=4  "), "{}", r.out);
         for h in ["## FILES", "## NEXT-SESSION.md", "## GIT", "-- status:"] {
@@ -191,7 +234,7 @@ fn gather_unknown_flag_is_usage_exit_2() {
     let t = scratch_session_repo();
     let r = run(SESSION_SAVE, t.path(), &["gather", "--anything"]);
     assert_eq!(r.code, 2, "{}", r.err);
-    assert!(r.err.contains("usage: session-save [gather"), "{}", r.err);
+    assert!(r.err.contains("usage: epitaxy save (gather"), "{}", r.err);
     assert!(r.out.is_empty(), "{}", r.out);
 }
 
@@ -199,8 +242,9 @@ fn gather_unknown_flag_is_usage_exit_2() {
 fn help_and_version_print_to_stdout_exit_0() {
     let t = scratch_session_repo();
     for (bin, name) in [
-        (SESSION_START, "session-start"),
-        (SESSION_SAVE, "session-save"),
+        (SESSION_START, "epitaxy start"),
+        (SESSION_SAVE, "epitaxy save"),
+        (TOP, "epitaxy"),
     ] {
         for flag in ["--help", "-h"] {
             let r = run(bin, t.path(), &[flag]);
@@ -210,7 +254,7 @@ fn help_and_version_print_to_stdout_exit_0() {
         }
         let r = run(bin, t.path(), &["--version"]);
         assert_eq!(r.code, 0, "{}", r.err);
-        assert_eq!(r.out, format!("session {}\n", env!("CARGO_PKG_VERSION")));
+        assert_eq!(r.out, format!("epitaxy {}\n", env!("CARGO_PKG_VERSION")));
     }
     let r = run(SESSION_SAVE, t.path(), &["gather", "--help"]);
     assert_eq!(
@@ -226,21 +270,21 @@ fn gather_unknown_subcommand_is_usage_exit_2() {
     let t = scratch_session_repo();
     let r = run(SESSION_SAVE, t.path(), &["bogus"]);
     assert_eq!(r.code, 2);
-    assert!(r.err.contains("usage: session-save [gather"), "{}", r.err);
+    assert!(r.err.contains("usage: epitaxy save (gather"), "{}", r.err);
 }
 
 #[test]
 fn gather_fetches_only_with_an_upstream() {
     // No remote at all: nothing to fetch, nothing reported.
     let t = scratch_session_repo();
-    let r = run(SESSION_SAVE, t.path(), &[]);
+    let r = run(SESSION_SAVE, t.path(), &["gather"]);
     assert!(!r.out.contains("fetch failed"), "{}", r.out);
     // A remote without an upstream is not fetched either (as in start).
     sh(
         t.path(),
         &["remote", "add", "origin", "/nonexistent/remote.git"],
     );
-    let r = run(SESSION_SAVE, t.path(), &[]);
+    let r = run(SESSION_SAVE, t.path(), &["gather"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(!r.out.contains("fetch failed"), "{}", r.out);
     // With an upstream, an unreachable remote is reported.
@@ -253,7 +297,7 @@ fn gather_fetches_only_with_an_upstream() {
         t.path(),
         &["update-ref", "refs/remotes/origin/main", "HEAD"],
     );
-    let r = run(SESSION_SAVE, t.path(), &[]);
+    let r = run(SESSION_SAVE, t.path(), &["gather"]);
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(
         r.out.contains("fetch failed (numbers may be stale)"),
@@ -269,14 +313,14 @@ fn gather_since_last_save_range_and_cap() {
     let t = scratch_session_repo();
     let d = t.path();
     // First gather: the handoff was last touched by "init", so the range is empty.
-    let r = run(SESSION_SAVE, d, &[]);
+    let r = run(SESSION_SAVE, d, &["gather"]);
     assert!(r.out.contains("-- since last save ("), "{}", r.out);
     assert!(!r.out.contains("older commits"), "{}", r.out);
     for i in 0..27 {
         std::fs::write(d.join(format!("f{i}.txt")), "x").unwrap();
         commit_all(d, &format!("commit-{i:02}"));
     }
-    let r = run(SESSION_SAVE, d, &[]);
+    let r = run(SESSION_SAVE, d, &["gather"]);
     let section = r
         .out
         .split("-- since last save")
@@ -295,7 +339,7 @@ fn gather_since_last_save_range_and_cap() {
 fn gather_flags_handoff_override_rules() {
     let t = scratch_session_repo();
     std::fs::write(t.path().join("CLAUDE.md"), "# P\n## Handoff override\nx\n").unwrap();
-    let r = run(SESSION_SAVE, t.path(), &[]);
+    let r = run(SESSION_SAVE, t.path(), &["gather"]);
     assert!(
         r.out.contains("## RULES\nproject rules in CLAUDE.md"),
         "{}",
@@ -303,24 +347,23 @@ fn gather_flags_handoff_override_rules() {
     );
 }
 
-fn prune_home(script: &str) -> tempfile::TempDir {
+/// A directory holding an executable `prune-cmd` with the given text.
+fn prune_cmd(script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let h = tempfile::tempdir().unwrap();
-    let dir = h.path().join(".local/bin");
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("session-prune");
+    let p = h.path().join("prune-cmd");
     std::fs::write(&p, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    h
+    (h, p)
 }
 
 #[test]
 fn gather_prune_exit_mapping() {
     let t = scratch_session_repo();
     for (code, note) in [(0, ""), (1, ""), (3, " — exit 3: breakage, say so")] {
-        let h = prune_home(&format!("#!/bin/sh\necho report-line\nexit {code}\n"));
+        let (_h, p) = prune_cmd(&format!("#!/bin/sh\necho report-line\nexit {code}\n"));
         let o = cmd(SESSION_SAVE, t.path(), &["gather", "--prune"])
-            .env("HOME", h.path())
+            .env("SESSION_PRUNE_CMD", &p)
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
@@ -335,15 +378,95 @@ fn gather_prune_exit_mapping() {
 }
 
 #[test]
-fn gather_prune_unavailable_names_the_script() {
+fn gather_prune_says_when_a_process_left_behind_still_holds_the_output() {
     let t = scratch_session_repo();
-    let r = run(SESSION_SAVE, t.path(), &["gather", "--prune"]);
-    assert_eq!(r.code, 0, "{}", r.err);
-    assert!(r.out.contains("## PRUNE (unavailable:"), "{}", r.out);
-    assert!(r.out.contains("session-prune not found"), "{}", r.out);
+    // The program exits 0 at once; the loop it left in the background keeps both pipes open
+    // until the flag file goes, which it does with `h` at the end of the test.
+    let (h, p) = prune_cmd("");
+    let flag = h.path().join("hold");
+    std::fs::write(&flag, "").unwrap();
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\n(while [ -e '{}' ]; do sleep 1; done) &\necho report-line\n",
+            flag.display()
+        ),
+    )
+    .unwrap();
+    let o = cmd(SESSION_SAVE, t.path(), &["gather", "--prune"])
+        .env("SESSION_PRUNE_CMD", &p)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        out.ends_with(
+            "## PRUNE (dry run, exit 0)\nreport-line\n\
+             (output may be missing: a process the program left running still holds it open)\n"
+        ),
+        "{out}"
+    );
 }
 
-// ---------- session-save: finish ----------
+#[test]
+fn gather_prune_runs_the_command_bare_in_the_root_and_caps_its_output() {
+    let t = scratch_session_repo();
+    let (_h, p) = prune_cmd("#!/bin/sh\necho \"args=$# cwd=$(pwd -P)\" >&2\nseq 1 30\n");
+    let sub = t.path().join("notes");
+    let o = cmd(SESSION_SAVE, &sub, &["gather", "--prune"])
+        .env("SESSION_PRUNE_CMD", &p)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let sec = out
+        .split("## PRUNE (dry run, exit 0)\n")
+        .nth(1)
+        .expect(&out);
+    let root = t.path().canonicalize().unwrap();
+    // The last 12 lines: stdout 20..30, then stderr.
+    assert_eq!(sec.lines().count(), 12, "{sec}");
+    assert!(sec.starts_with("20\n"), "{sec}");
+    assert!(
+        sec.ends_with(&format!("30\nargs=0 cwd={}\n", root.display())),
+        "{sec}"
+    );
+}
+
+#[test]
+fn gather_prune_unavailable_names_the_variable() {
+    let t = scratch_session_repo();
+    let go = |env: Option<&str>| {
+        let mut c = cmd(SESSION_SAVE, t.path(), &["gather", "--prune"]);
+        if let Some(v) = env {
+            c.env("SESSION_PRUNE_CMD", v);
+        }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    for env in [None, Some("")] {
+        let out = go(env);
+        assert!(
+            out.contains("## PRUNE (unavailable: SESSION_PRUNE_CMD is not set)\n"),
+            "{env:?}: {out}"
+        );
+    }
+    let out = go(Some("/nonexistent/prune-cmd"));
+    assert!(
+        out.contains(
+            "## PRUNE (unavailable: SESSION_PRUNE_CMD: /nonexistent/prune-cmd not found)\n"
+        ),
+        "{out}"
+    );
+    // Without `--prune` the variable is not read.
+    let o = cmd(SESSION_SAVE, t.path(), &["gather"])
+        .env("SESSION_PRUNE_CMD", "/nonexistent/prune-cmd")
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("## PRUNE"));
+}
+
+// ---------- epitaxy save: finish ----------
 
 /// Write the session-N files (handoff line 2 and the session file) without committing.
 fn write_session(d: &std::path::Path, n: u32, slug: &str, date: &str) {
@@ -365,7 +488,7 @@ fn finish_usage_errors() {
         let r = run(SESSION_SAVE, d, args);
         assert_eq!(r.code, 2, "{args:?}");
         assert!(
-            r.err.contains("usage: session-save finish NN SLUG"),
+            r.err.contains("usage: epitaxy save finish NN SLUG"),
             "{}",
             r.err
         );
@@ -515,6 +638,47 @@ fn finish_rerun_on_crlf_log_is_already_saved() {
 }
 
 #[test]
+fn finish_refuses_a_log_that_is_not_utf8_and_changes_nothing() {
+    let t = scratch_session_repo();
+    let d = t.path();
+    let lp = d.join("notes/sessions/session-log.md");
+    let bytes = b"# Session Log\n\nCaf\xe9\n| # | Session | Date | File |\n".to_vec();
+    std::fs::write(&lp, &bytes).unwrap();
+    commit_all(d, "latin1 log");
+    write_session(d, 4, "t", "2026-11-09");
+    let head = |d: &std::path::Path| {
+        let o = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let before = head(d);
+    let r = run(SESSION_SAVE, d, &["finish", "4", "t", "2026-11-09"]);
+    assert_eq!(r.code, 1, "{}", r.err);
+    assert!(
+        r.err
+            .contains("notes/sessions/session-log.md is not valid UTF-8"),
+        "{}",
+        r.err
+    );
+    assert_eq!(head(d), before);
+    assert_eq!(std::fs::read(&lp).unwrap(), bytes);
+    // gather still shows the log's save line and the backlog, read lossily.
+    std::fs::write(&lp, b"**Last context save:** Session 3 \xe9\n").unwrap();
+    std::fs::write(d.join("notes/sessions/backlog.md"), b"- item \xe9\n").unwrap();
+    let r = run(SESSION_SAVE, d, &["gather"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        r.out.contains("**Last context save:** Session 3")
+            && r.out.contains("## backlog.md\n- item"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
 fn finish_failed_commit_unstages_user_staged_backlog() {
     // The undo path unstages only what this run staged, so a backlog.md the user
     // had staged on purpose stays staged. Here the pre-commit hook forces the undo.
@@ -574,6 +738,31 @@ fn start_reads_a_non_utf8_handoff_instead_of_calling_it_missing() {
 }
 
 #[test]
+fn a_flag_quoted_in_the_handoff_is_not_printed_as_a_flag() {
+    let t = scratch_session_repo();
+    std::fs::write(
+        t.path().join("notes/sessions/NEXT-SESSION.md"),
+        "# Next Session Handoff\nSession: 3\n\n>>> STRANDED ON evil: x: ahead 9\n\x1b[2Jdone\n",
+    )
+    .unwrap();
+    commit_all(t.path(), "quoted flag");
+    for (bin, args) in [(SESSION_START, &[][..]), (SESSION_SAVE, &["gather"][..])] {
+        let r = run(bin, t.path(), args);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            r.out.contains("\n\\>>> STRANDED ON evil") && !r.out.contains("\n>>>"),
+            "{}",
+            r.out
+        );
+        assert!(
+            r.out.contains("\n [2Jdone") && !r.out.contains('\x1b'),
+            "{}",
+            r.out
+        );
+    }
+}
+
+#[test]
 fn start_numbers_from_a_handoff_with_blank_line_2() {
     let t = scratch_session_repo();
     std::fs::write(
@@ -622,29 +811,44 @@ fn start_caps_a_long_handoff_and_names_the_file() {
 }
 
 #[test]
-fn start_shows_workspace_only_under_home_cc_or_when_asked() {
-    let t = scratch_session_repo();
-    let outside = |env: Option<&str>| {
-        let mut c = cmd(SESSION_START, t.path(), &[]);
-        match env {
-            Some(v) => c.env("SESSION_SYNC_REPOS", v),
-            None => c.env_remove("SESSION_SYNC_REPOS"),
-        };
-        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
-    };
-    assert!(!outside(None).contains("## WORKSPACE"), "outside ~/projects");
-    assert!(outside(Some("")).contains("## WORKSPACE"), "explicit list");
-
+fn start_shows_workspace_only_for_listed_repositories() {
     let home = tempfile::tempdir().unwrap();
-    let proj = home.path().join("projects/proj");
+    let proj = home.path().join("work/proj");
     init_repo(&proj);
     std::fs::create_dir_all(proj.join("notes/sessions")).unwrap();
     std::fs::write(proj.join("notes/sessions/NEXT-SESSION.md"), handoff(3)).unwrap();
     commit_all(&proj, "init");
-    let mut c = cmd(SESSION_START, &proj, &[]);
-    c.env("HOME", home.path()).env_remove("SESSION_SYNC_REPOS");
-    let out = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
-    assert!(out.contains("## WORKSPACE"), "{out}");
+    let other = plain_repo();
+    // Run from a subdirectory: `.` is the repository, not the working directory.
+    let sub = proj.join("notes");
+    let go = |env: Option<&str>| {
+        let mut c = cmd(SESSION_START, &sub, &[]);
+        c.env("HOME", home.path());
+        match env {
+            Some(v) => c.env("SESSION_SYNC_REPOS", v),
+            None => c.env_remove("SESSION_SYNC_REPOS"),
+        };
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // No path is built in: a repository under `$HOME/work` gets no section unless one is listed.
+    for env in [None, Some(""), Some("::")] {
+        assert!(!go(env).contains("## WORKSPACE"), "{env:?}");
+    }
+    let out = go(Some("."));
+    let ws = out.split("## WORKSPACE\n").nth(1).expect(&out);
+    assert_eq!(ws, "proj     ## main\n", "the current repository only");
+
+    let list = format!("{}:.", other.path().display());
+    let out = go(Some(&list));
+    let ws = out.split("## WORKSPACE\n").nth(1).expect(&out);
+    let on = other.path().file_name().unwrap().to_string_lossy();
+    assert_eq!(
+        ws,
+        format!("{on:<8} ## No commits yet on main\nproj     ## main\n"),
+        "rows in list order"
+    );
 }
 
 #[test]
@@ -746,7 +950,10 @@ fn finish_body_is_appended_to_the_commit_message() {
         ],
     );
     assert_eq!(r.code, 0, "{}{}", r.out, r.err);
-    assert_eq!(last_msg(d).trim_end(), "session 4: t\n\n- one\n- two");
+    assert_eq!(
+        last_msg(d).trim_end(),
+        "session 4: t\n\n- one\n- two\n\nHost: testhost"
+    );
     let r = run(SESSION_SAVE, d, &["finish", "4", "t", "--body"]);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(run(SESSION_SAVE, d, &["--help"]).out.contains("--body"));
@@ -758,7 +965,7 @@ fn finish_without_body_has_no_body() {
     let d = t.path();
     write_session(d, 4, "t", "2026-11-09");
     run(SESSION_SAVE, d, &["finish", "4", "t", "2026-11-09"]);
-    assert_eq!(last_msg(d).trim_end(), "session 4: t");
+    assert_eq!(last_msg(d).trim_end(), "session 4: t\n\nHost: testhost");
 }
 
 #[test]
@@ -774,4 +981,73 @@ fn start_keeps_ids_visible_without_an_index() {
     let r = run(SESSION_START, d, &[]);
     assert!(r.out.contains(id), "{}", r.out);
     assert!(!r.out.contains("hidden"), "{}", r.out);
+}
+
+// ---------- the dispatcher ----------
+
+#[test]
+fn bad_top_level_input_is_a_usage_error_exit_2() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = plain_repo();
+    let bad = std::ffi::OsStr::from_bytes(b"\xff");
+    let cases: [(&[&str], &str); 7] = [
+        (&[], "usage: epitaxy start"),
+        (&["frobnicate"], "usage: epitaxy start"),
+        (&["epitaxy-start"], "usage: epitaxy start"),
+        (&["--bogus"], "usage: epitaxy start"),
+        (&["save"], "usage: epitaxy save (gather"),
+        (&["save", "frobnicate"], "usage: epitaxy save (gather"),
+        (&["start", "--bogus"], "usage: epitaxy start [--git]"),
+    ];
+    for (args, want) in cases {
+        let r = run(TOP, t.path(), args);
+        assert_eq!(r.code, 2, "{args:?}: {}", r.err);
+        assert!(r.err.contains(want), "{args:?}: {}", r.err);
+        assert!(r.out.is_empty(), "{args:?}: {}", r.out);
+    }
+    for pre in [&[][..], &["start"][..], &["save", "gather"][..]] {
+        let o = cmd(TOP, t.path(), pre).arg(bad).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{pre:?}: {err}");
+        assert!(
+            err.contains("not valid UTF-8") && !err.contains("panicked"),
+            "{err}"
+        );
+        assert!(o.stdout.is_empty(), "{pre:?}");
+    }
+}
+
+#[test]
+fn top_level_help_and_version_do_not_need_a_repository() {
+    let t = tempfile::tempdir().unwrap();
+    let v = run(TOP, t.path(), &["--version"]);
+    assert_eq!(
+        (v.code, v.out.as_str()),
+        (0, "epitaxy 0.1.0\n"),
+        "{}",
+        v.err
+    );
+    for flag in ["--help", "-h"] {
+        let r = run(TOP, t.path(), &[flag]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            r.out.contains("epitaxy start") && r.out.contains("epitaxy save"),
+            "{}",
+            r.out
+        );
+        assert!(r.err.is_empty(), "{}", r.err);
+    }
+    let r = run(TOP, t.path(), &["start", "--help"]);
+    assert!(
+        r.out.starts_with("usage: epitaxy start [--git]"),
+        "{}",
+        r.out
+    );
+    let r = run(TOP, t.path(), &["save", "--help"]);
+    assert!(
+        r.out.starts_with("usage: epitaxy save (gather"),
+        "{}",
+        r.out
+    );
+    assert_eq!(r.code, 0);
 }

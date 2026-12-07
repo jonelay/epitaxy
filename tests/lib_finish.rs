@@ -2,8 +2,8 @@
 
 mod common;
 use common::{commit_all, handoff, isolate_git, scratch_session_repo, sh};
-use session::Repo;
-use session::save::finish;
+use epitaxy::Repo;
+use epitaxy::save::finish;
 use std::path::Path;
 
 const DATE: &str = "2026-11-09";

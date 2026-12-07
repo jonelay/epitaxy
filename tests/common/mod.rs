@@ -45,20 +45,28 @@ pub fn init_repo(dir: &Path) {
 
 use std::process::Output;
 
-pub const SESSION_START: &str = env!("CARGO_BIN_EXE_session-start");
-pub const SESSION_SAVE: &str = env!("CARGO_BIN_EXE_session-save");
+pub const EPITAXY: &str = env!("CARGO_BIN_EXE_epitaxy");
+/// The subcommands, as the `sub` argument of [`cmd`] and [`run`]; `TOP` runs no subcommand.
+pub const SESSION_START: &str = "start";
+pub const SESSION_SAVE: &str = "save";
+pub const TOP: &str = "";
 
-/// A child process of `bin` in `dir`, isolated from host git config and the real HOME.
-/// HOME is the scratch dir itself so `--prune` and workspace discovery never touch the user's files.
-pub fn cmd(bin: &str, dir: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(bin);
-    c.args(args)
+/// A child process of `epitaxy sub` in `dir`, isolated from host git config and the real HOME.
+/// HOME is the scratch dir itself, and no repositories, hosts or prune command are named, so a
+/// run never touches the user's files or another machine.
+pub fn cmd(sub: &str, dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(EPITAXY);
+    c.args(Some(sub).filter(|s| !s.is_empty()))
+        .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("HOME", dir)
-        .env("SESSION_SYNC_REPOS", "");
+        .env("SESSION_SYNC_REPOS", "")
+        .env("SESSION_HOST", "testhost")
+        .env_remove("SESSION_HOSTS")
+        .env_remove("SESSION_PRUNE_CMD");
     c
 }
 
@@ -69,8 +77,8 @@ pub struct Run {
     pub err: String,
 }
 
-pub fn run(bin: &str, dir: &Path, args: &[&str]) -> Run {
-    let o: Output = cmd(bin, dir, args).output().unwrap();
+pub fn run(sub: &str, dir: &Path, args: &[&str]) -> Run {
+    let o: Output = cmd(sub, dir, args).output().unwrap();
     Run {
         code: o.status.code().unwrap(),
         out: String::from_utf8_lossy(&o.stdout).into_owned(),

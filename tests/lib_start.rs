@@ -1,13 +1,12 @@
 //! `start::run` sections and `gather` details against scratch repositories.
-//! Environment-dependent pieces (hooksPath, default sync repos, `ent`) run as child processes.
+//! Environment-dependent pieces (the sync list, `ent`) run as child processes.
 
 mod common;
 use common::{
-    SESSION_SAVE, SESSION_START, cmd, commit_all, handoff, isolate_git, run, scratch_session_repo,
-    sh,
+    SESSION_SAVE, SESSION_START, cmd, commit_all, handoff, isolate_git, scratch_session_repo, sh,
 };
-use session::Repo;
-use session::start::{Opts, run as start};
+use epitaxy::Repo;
+use epitaxy::start::{Opts, run as start};
 
 /// Empty the workspace list once for this binary so `start` touches only the scratch repo.
 fn quiet() {
@@ -15,7 +14,11 @@ fn quiet() {
     isolate_git();
     ONCE.call_once(|| {
         // SAFETY: runs once before any test body in this binary starts a process or thread.
-        unsafe { std::env::set_var("SESSION_SYNC_REPOS", "") };
+        unsafe {
+            std::env::set_var("SESSION_SYNC_REPOS", "");
+            std::env::remove_var("SESSION_HOSTS");
+            std::env::remove_var("SESSION_PRUNE_CMD");
+        }
     });
 }
 
@@ -144,48 +147,13 @@ fn decisions_fall_back_to_the_latest_log() {
     );
 }
 
-fn nested_cc(home: &std::path::Path, hooks: Option<&str>) -> String {
-    let cc = home.join("projects");
-    common::init_repo(&cc);
-    if let Some(h) = hooks {
-        sh(&cc, &["config", "core.hooksPath", h]);
-    }
-    cc.to_str().unwrap().to_string()
-}
-
 #[test]
-fn hooks_path_line_reports_expected_unexpected_and_unset() {
-    for (hooks, want) in [
-        (Some("hooks"), "hooksPath=hooks\n"),
-        (Some("other"), "hooksPath=other  <<< expected: hooks\n"),
-        (None, "hooksPath=UNSET  <<< expected: hooks\n"),
-    ] {
-        let t = scratch_session_repo();
-        let home = tempfile::tempdir().unwrap();
-        let cc = nested_cc(home.path(), hooks);
-        let r = cmd(SESSION_START, t.path(), &[])
-            .env("SESSION_SYNC_REPOS", &cc)
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&r.stdout);
-        assert!(out.contains(want), "{hooks:?}: {out}");
-    }
-}
-
-#[test]
-fn no_hooks_line_without_a_cc_repo_in_the_list() {
-    let t = scratch_session_repo();
-    let r = run(SESSION_START, t.path(), &[]);
-    assert!(!r.out.contains("hooksPath"), "{}", r.out);
-}
-
-#[test]
-fn sync_repos_defaults_to_home_cc_and_env_overrides() {
+fn sync_repos_come_only_from_the_variable() {
     let t = scratch_session_repo();
     let home = t.path(); // cmd() sets HOME to the scratch dir
-    nested_cc(home, Some("hooks"));
-    // Run inside `$HOME/projects`: the default list is shown only for a repo under it.
-    let cc = home.join("projects");
+    // Run inside `$HOME/work`: no path is built in, so only the variable lists anything.
+    let cc = home.join("work");
+    common::init_repo(&cc);
     std::fs::create_dir_all(cc.join("notes/sessions")).unwrap();
     std::fs::write(
         cc.join("notes/sessions/NEXT-SESSION.md"),
@@ -201,20 +169,25 @@ fn sync_repos_defaults_to_home_cc_and_env_overrides() {
         };
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
     };
-    let d = out(None);
-    let ws = d.split("## WORKSPACE\n").nth(1).unwrap();
+    for env in [None, Some(""), Some(":")] {
+        let o = out(env);
+        assert!(o.starts_with("This is Session 4."), "{env:?}: {o}");
+        assert!(
+            !o.contains("## WORKSPACE"),
+            "{env:?}: nothing is listed by default: {o}"
+        );
+    }
+    // `.` is the current repository, shown under its directory name.
+    let d = out(Some("."));
+    let ws = d.split("## WORKSPACE\n").nth(1).expect(&d);
+    assert!(ws.starts_with("work     ## "), "{ws}");
+    assert_eq!(ws.lines().count(), 1, "one row, nothing else: {ws}");
+    // A directory inside the repository is not a second repository.
+    let d = out(Some(".:notes"));
+    let ws = d.split("## WORKSPACE\n").nth(1).expect(&d);
     assert!(
-        ws.contains("hooksPath=hooks"),
-        "default list includes $HOME/projects: {ws}"
-    );
-    assert!(ws.contains("tools") && ws.contains("ref"), "{ws}");
-    let e = out(Some(""));
-    assert!(
-        !e.split("## WORKSPACE\n")
-            .nth(1)
-            .unwrap()
-            .contains("hooksPath"),
-        "{e}"
+        ws.contains("\nnotes    MISSING (no git repository at this path)\n"),
+        "{ws}"
     );
 }
 
@@ -233,7 +206,7 @@ fn gather_reports_ent_issues_when_ent_and_data_branch_exist() {
         std::env::var("PATH").unwrap()
     );
     let go = || {
-        let o = cmd(SESSION_SAVE, d, &[])
+        let o = cmd(SESSION_SAVE, d, &["gather"])
             .env("PATH", &path)
             .output()
             .unwrap();
@@ -274,7 +247,7 @@ fn gather_prints_sections_for_files_and_status_cap() {
     for i in 0..30 {
         std::fs::write(d.join(format!("u{i:02}.txt")), "x").unwrap();
     }
-    let out = session::save::gather(&Repo::at(d), false).unwrap();
+    let out = epitaxy::save::gather(&Repo::at(d), false).unwrap();
     assert!(
         out.contains("has notes/sessions/backlog.md\nhas notes/sessions/session-log.md"),
         "{out}"

@@ -2,7 +2,7 @@
 
 mod common;
 use common::{commit_all, handoff, isolate_git, scratch_session_repo, sh};
-use session::{Repo, number, number_on};
+use epitaxy::{Repo, number, number_on};
 
 #[test]
 fn current_branch_is_excluded() {

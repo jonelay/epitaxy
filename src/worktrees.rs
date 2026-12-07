@@ -18,6 +18,16 @@ pub struct Wt {
 }
 
 /// Parse `git worktree list --porcelain`.
+///
+/// # Examples
+///
+/// ```
+/// use epitaxy::worktrees::parse;
+/// let wts = parse("worktree /r\nbranch refs/heads/main\n\nworktree /r/w\nprunable gone\n");
+/// assert_eq!(wts.len(), 2);
+/// assert_eq!(wts[0].branch.as_deref(), Some("main"));
+/// assert!(wts[1].branch.is_none() && wts[1].prunable);
+/// ```
 pub fn parse(porcelain: &str) -> Vec<Wt> {
     let mut out = Vec::new();
     let mut cur: Option<Wt> = None;
@@ -45,6 +55,14 @@ pub fn parse(porcelain: &str) -> Vec<Wt> {
 }
 
 /// A Claude Code isolation worktree, not a lane someone named.
+///
+/// # Examples
+///
+/// ```
+/// use epitaxy::worktrees::is_agent;
+/// assert!(is_agent("/r/.claude/worktrees/agent-1"));
+/// assert!(!is_agent("/r/lane"));
+/// ```
 pub fn is_agent(path: &str) -> bool {
     path.contains("/.claude/worktrees/")
 }
@@ -124,7 +142,7 @@ pub fn section(rows: &[Row], agents: &Agents, prunable: usize, home: &str) -> Op
     }
     if agents.total > 0 {
         out.push_str(&format!(
-            "{} agent worktrees ({} merged, {} not); `prune` removes merged ones\n",
+            "{} agent worktrees ({} merged, {} not); `git worktree remove` drops a merged one\n",
             agents.total,
             agents.merged,
             agents.total - agents.merged
@@ -142,11 +160,11 @@ pub fn section(rows: &[Row], agents: &Agents, prunable: usize, home: &str) -> Op
 mod tests {
     use super::*;
 
-    const PORCELAIN: &str = "worktree /h/projects/p\nHEAD abc\nbranch refs/heads/main\n\nworktree /h/projects/p-wt\nHEAD def\nbranch refs/heads/feat/x\n\nworktree /tmp/gone\nHEAD 000\ndetached\nprunable gitdir file points to non-existent location\n\nworktree /h/projects/p/.claude/worktrees/agent-1\nHEAD 111\nbranch refs/heads/worktree-agent-1\n";
+    const PORCELAIN: &str = "worktree /h/repos/p\nHEAD abc\nbranch refs/heads/main\n\nworktree /h/repos/p-wt\nHEAD def\nbranch refs/heads/feat/x\n\nworktree /tmp/gone\nHEAD 000\ndetached\nprunable gitdir file points to non-existent location\n\nworktree /h/repos/p/.claude/worktrees/agent-1\nHEAD 111\nbranch refs/heads/worktree-agent-1\n";
 
     fn row(b: &str, save: Option<u32>) -> Row {
         Row {
-            path: format!("/h/projects/{b}"),
+            path: format!("/h/repos/{b}"),
             branch: b.into(),
             current: b == "main",
             ahead_behind: Some((2, 0)),
@@ -183,7 +201,7 @@ mod tests {
             s.contains("handoff 5 STALE") && !s.contains("handoff 10 STALE"),
             "{s}"
         );
-        assert!(s.contains("~/projects/feat/x"));
+        assert!(s.contains("~/repos/feat/x"));
     }
 
     #[test]
